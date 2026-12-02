@@ -1,3 +1,4 @@
+import { discoveryNetwork } from "./seating";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createElement } from "react";
@@ -140,4 +141,21 @@ test("机房入口提供创建、尺寸和未分配设备核对", () => {
   assert.match(html, /未分配/);
   assert.match(html, /只看冲突、待核对或未匹配/);
   assert.match(html, /<button disabled="">无需核对<\/button>/);
+});
+
+test("发现网段覆盖普通 IPv4、点对点和单地址", () => {
+  assert.deepEqual(discoveryNetwork("10.20.7.31/16"), {
+    network: "10.20.0.0/16",
+    count: 65534,
+  });
+  assert.equal(discoveryNetwork("192.0.2.0/24").count, 254);
+  assert.equal(discoveryNetwork("192.0.2.4/31").count, 2);
+  assert.equal(discoveryNetwork("192.0.2.5/32").count, 1);
+  for (const network of [
+    "10.0.0.256/24",
+    "0.0.0.0/0",
+    "224.0.0.0/24",
+    "10.0.0.0/15",
+  ])
+    assert.throws(() => discoveryNetwork(network));
 });

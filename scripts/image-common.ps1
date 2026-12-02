@@ -18,6 +18,7 @@ function Get-ImageConfiguration {
         $configuration.ca_sha256 -notmatch '^[a-fA-F0-9]{64}$' -or
         $configuration.service_name -notmatch '^WCCS-[A-Za-z0-9-]{1,48}$' -or
         $configuration.image_version -notmatch '^[A-Za-z0-9._-]{1,64}$') { throw 'image_configuration_invalid' }
+    if ([string]::IsNullOrWhiteSpace($configuration.server)) { $configuration.server = 'https://wccs-site.invalid' }
     $configuration.server = Get-ClientOrigin $configuration.server
     $configuration.install_directory = Get-ClientPath $configuration.install_directory
     return $configuration
@@ -145,6 +146,12 @@ function Publish-ImageLoginTemplate {
     }
 }
 
+function Assert-ImageDesktopRecovered {
+    param([string]$InstallDirectory)
+    $pending = Join-Path $InstallDirectory 'data/device.desktop-image/pending.json'
+    if (Test-Path -LiteralPath $pending) { throw 'mother_desktop_recovery_pending' }
+}
+
 function Remove-ImageMotherMaterial {
     param([string]$Journal, [hashtable]$Expected)
     $record = Read-ClientJson (Get-ClientPath $Journal)
@@ -152,6 +159,7 @@ function Remove-ImageMotherMaterial {
     foreach ($key in $Expected.Keys) {
         if (-not $record.ContainsKey($key) -or $record[$key] -ne $Expected[$key]) { throw 'image_cleanup_journal_conflict' }
     }
+    Assert-ImageDesktopRecovered $Expected.install_directory
     foreach ($path in @($Expected.state_directory, $Expected.install_directory)) {
         $resolved = Get-ClientPath $path
         if ($resolved -ne $path) { throw 'image_cleanup_path_changed' }

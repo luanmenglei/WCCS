@@ -1,6 +1,6 @@
 import { seatStatusLabels } from "../fleet";
 import { checkLabel, type Snapshot } from "../contracts";
-import type { Room, Draft } from "../seating";
+import { bindingIssues, type Room, type Draft } from "../seating";
 
 export function SeatGrid({
   draft,
@@ -76,28 +76,36 @@ export function SeatGrid({
                           }
                         />
                       </label>
-                      <label>
-                        预期 IP
-                        <input
-                          aria-label={`第${row + 1}行第${seat.column + 1}列IP`}
-                          placeholder="未配置"
-                          value={seat.expected_ip ?? ""}
-                          onChange={(event) =>
-                            edit({
-                              ...draft,
-                              seats: draft.seats.map((item) =>
-                                item === seat
-                                  ? {
-                                      ...item,
-                                      expected_ip:
-                                        event.target.value.trim() || null,
-                                    }
-                                  : item,
-                              ),
-                            })
-                          }
-                        />
-                      </label>
+                      {!draft.binding && (
+                        <label>
+                          预期 IP
+                          <input
+                            aria-label={`第${row + 1}行第${seat.column + 1}列IP`}
+                            placeholder="未配置"
+                            value={seat.expected_ip ?? ""}
+                            onChange={(event) =>
+                              edit({
+                                ...draft,
+                                seats: draft.seats.map((item) =>
+                                  item === seat
+                                    ? {
+                                        ...item,
+                                        expected_ip:
+                                          event.target.value.trim() || null,
+                                      }
+                                    : item,
+                                ),
+                              })
+                            }
+                          />
+                        </label>
+                      )}
+                      {draft.binding && (
+                        <small>{live?.bound_ip ?? "等待设备匹配"}</small>
+                      )}
+                      {live?.binding_issue && (
+                        <small>{bindingIssues[live.binding_issue]}</small>
+                      )}
                       {live && live.expected_ip !== seat.expected_ip && (
                         <small>
                           生效 IP：{live.expected_ip ?? "未配置"} → 草稿：

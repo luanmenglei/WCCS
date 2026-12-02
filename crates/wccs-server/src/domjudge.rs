@@ -221,7 +221,10 @@ async fn local_plan(tx: &Transaction<'_>, input: &Write) -> ApiResult<Value> {
                 room["name"].as_str().unwrap_or(""),
                 seat["number"]
             ));
-            target["ip"] = seat["expected_ip"].clone();
+            target["ip"] = seat["bound_ip"]
+                .as_str()
+                .or(seat["expected_ip"].as_str())
+                .into();
             target["device_id"] = seat["devices"][0].clone();
             target["reason"] = if seat["status"] == "online" {
                 Value::Null

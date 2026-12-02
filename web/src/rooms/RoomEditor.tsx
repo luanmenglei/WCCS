@@ -3,6 +3,7 @@ import type { z } from "zod";
 import { api, type Mutation } from "../api";
 import type { Snapshot } from "../contracts";
 import {
+  bindingIssues,
   errors,
   layout,
   roomPreviewSchema,
@@ -248,6 +249,67 @@ export function RoomEditor({
           {draft.start_number + draft.rows * draft.columns - 1}，共{" "}
           {draft.seats.length} 个位置。逐格编辑编号会切换到自定义排列。
         </p>
+        <div className="room-controls">
+          <label>
+            座位匹配方式
+            <select
+              value={draft.binding ? "name" : "ip"}
+              onChange={(e) => {
+                setText("");
+                edit({
+                  ...draft,
+                  binding:
+                    e.target.value === "name"
+                      ? { prefix: "", network: null }
+                      : null,
+                  seats: draft.seats.map((s) => ({ ...s, expected_ip: null })),
+                });
+              }}
+            >
+              <option value="name">机器名前缀与座号</option>
+              <option value="ip">逐座固定 IP</option>
+            </select>
+          </label>
+          {draft.binding && (
+            <>
+              <label>
+                机器名前缀
+                <input
+                  placeholder="503"
+                  value={draft.binding.prefix}
+                  onChange={(e) =>
+                    edit({
+                      ...draft,
+                      binding: { ...draft.binding!, prefix: e.target.value },
+                    })
+                  }
+                />
+              </label>
+              <label>
+                机房专属网段（可选）
+                <input
+                  placeholder="例如 10.20.3.0/24"
+                  value={draft.binding.network ?? ""}
+                  onChange={(e) =>
+                    edit({
+                      ...draft,
+                      binding: {
+                        ...draft.binding!,
+                        network: e.target.value.trim() || null,
+                      },
+                    })
+                  }
+                />
+              </label>
+            </>
+          )}
+        </div>
+        {draft.binding && (
+          <p>
+            机器名按“前缀-座号”识别，例如 503-041 对应 503 机房的 41
+            号。暂时不知道机房网段可以留空。
+          </p>
+        )}
         <SeatGrid
           draft={draft}
           current={current}
@@ -258,21 +320,23 @@ export function RoomEditor({
           setSelected={setSelected}
           edit={edit}
         />
-        <BatchIpEditor
-          draft={draft}
-          batch={batch}
-          text={text}
-          setText={setText}
-          attempt={attempt}
-          onPreview={(seats) => {
-            setBatch(seats);
-            setPreview(null);
-          }}
-          onApply={(seats) => {
-            edit({ ...draft, seats });
-            setText("");
-          }}
-        />
+        {!draft.binding && (
+          <BatchIpEditor
+            draft={draft}
+            batch={batch}
+            text={text}
+            setText={setText}
+            attempt={attempt}
+            onPreview={(seats) => {
+              setBatch(seats);
+              setPreview(null);
+            }}
+            onApply={(seats) => {
+              edit({ ...draft, seats });
+              setText("");
+            }}
+          />
+        )}
         <div className="room-actions">
           <button
             className="primary"
@@ -281,6 +345,7 @@ export function RoomEditor({
               dimensionsPending ||
               invalid.size > 0 ||
               !draft.name.trim() ||
+              (draft.binding != null && !draft.binding.prefix.trim()) ||
               !!batch ||
               !!text
             }
@@ -385,7 +450,7 @@ export function RoomEditor({
                           {change.incoming_devices
                             .map(
                               (device) =>
-                                `${device.id}${device.needs_review ? "（待核对）" : ""}`,
+                                `${device.id}${device.binding_issue ? "（" + (bindingIssues[device.binding_issue] ?? "待核对") + "）" : ""}`,
                             )
                             .join("、") || "—"}
                         </td>

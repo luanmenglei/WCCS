@@ -40,13 +40,17 @@ export function Rooms(props: Props) {
       <div className="section-header">
         <div>
           <h2>机房与座位</h2>
-          <p>按物理位置维护座位，认证设备通过来源 IP 匹配。</p>
+          <p>按机器名识别物理座位，可为机房增加来源网段校验。</p>
         </div>
         <button
           disabled={props.disabled}
           onClick={() => {
             const room = newRoom();
-            load({ ...room, seats: layout(room) });
+            load({
+              ...room,
+              binding: { prefix: "", network: null },
+              seats: layout(room),
+            });
           }}
         >
           创建机房

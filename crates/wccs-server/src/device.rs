@@ -116,7 +116,12 @@ pub async fn heartbeat(
     tx.execute(
         "UPDATE devices SET last_seen=$1,boot_id=$2,agent_version=$3,peer_ip=$5,
         previous_ip=CASE WHEN observed_ip IS DISTINCT FROM $6 THEN observed_ip ELSE previous_ip END,
-        needs_review=needs_review OR (address_version>0 AND observed_ip IS DISTINCT FROM $6),
+        needs_review=CASE WHEN last_seen IS NULL AND EXISTS (
+            SELECT 1 FROM seat_device_evidence e JOIN image_applications a ON a.id=devices.application_id
+            JOIN rooms r ON r.machine_prefix IS NOT NULL JOIN seats s ON s.room_id=r.id
+            WHERE e.id=devices.id AND a.observed_ip=$6 AND e.seat_name=r.machine_prefix||'-'||s.number::text
+            AND (r.ip_network IS NULL OR $6::text::inet <<= r.ip_network)
+        ) THEN false ELSE needs_review OR (address_version>0 AND observed_ip IS DISTINCT FROM $6) END,
         address_version=address_version + CASE WHEN address_version=0 OR observed_ip IS DISTINCT FROM $6 THEN 1 ELSE 0 END,
         observed_ip=$6,address_source=$7,reported_ips=$8 WHERE id=$4",
         &[&now(), &input.boot_id, &input.agent_version, &id, &peer.ip().to_canonical().to_string(), &observed, &source, &serde_json::to_value(&input.reported_ips).unwrap()],

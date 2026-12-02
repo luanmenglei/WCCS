@@ -103,8 +103,11 @@ export function Events({
   const [handling, setHandling] = useState("acknowledged");
   const [saving, setSaving] = useState(false);
   const [filters, setFilters] = useState<Record<string, string>>(() => ({
-    request_id:
-      new URLSearchParams(location.hash.split("?")[1]).get("request_id") ?? "",
+    ...Object.fromEntries(
+      [...new URLSearchParams(location.hash.split("?")[1])].filter(([key]) =>
+        ["request_id", "operation"].includes(key),
+      ),
+    ),
   }));
   const [query, setQuery] = useState("");
   const [items, setItems] = useState<Event[]>([]);
@@ -145,11 +148,15 @@ export function Events({
   useEffect(() => {
     const requestSequence = sequence;
     const detailSequence = detailsSequence;
-    const request = new URLSearchParams(location.hash.split("?")[1]).get(
-      "request_id",
-    );
+    const params = new URLSearchParams(location.hash.split("?")[1]);
     void load(
-      request ? new URLSearchParams({ request_id: request }).toString() : "",
+      eventQuery(
+        Object.fromEntries(
+          [...params].filter(([key]) =>
+            ["request_id", "operation"].includes(key),
+          ),
+        ),
+      ),
     );
     return () => {
       requestSequence.current++;
@@ -175,6 +182,14 @@ export function Events({
   }
   return (
     <section className="panel">
+      <button
+        onClick={() => {
+          setFilters({ operation: "peripheral_changed" });
+          void load("operation=peripheral_changed");
+        }}
+      >
+        键鼠插拔告警
+      </button>
       <form
         className="event-filters"
         onSubmit={(e) => {
@@ -311,7 +326,11 @@ export function Events({
                       (item.legacy ? "历史身份未记录" : "无操作员身份")}
                   </small>
                 </td>
-                <td>{item.operation}</td>
+                <td>
+                  {item.operation === "peripheral_changed"
+                    ? "键鼠插拔"
+                    : item.operation}
+                </td>
                 <td>
                   {item.target ?? "未知"}
                   <small>{scopeLabel(item)}</small>
@@ -422,6 +441,19 @@ export function Events({
               <a href="#/operators">查看操作员</a>
             )}
           </div>
+          {detail.operation === "file_distribution" && detail.request_id && (
+            <a
+              href={
+                "#/distribution?request_id=" +
+                encodeURIComponent(detail.request_id)
+              }
+            >
+              查看完整分发批次
+            </a>
+          )}
+          {detail.operation === "peripheral_changed" && (
+            <PeripheralDetail detail={detail} />
+          )}
           <h3>告警与事件处置</h3>
           <p>
             {detail.handling
@@ -441,7 +473,9 @@ export function Events({
             </select>
           </label>
           <label>
-            处置说明
+            {detail.operation === "peripheral_changed"
+              ? "更换核对记录（设备、键鼠功能、存储限制核验结果）"
+              : "处置说明"}
             <textarea
               value={note}
               disabled={disabled || saving}
@@ -486,5 +520,39 @@ export function Events({
         </DetailsDialog>
       )}
     </section>
+  );
+}
+
+function PeripheralDetail({ detail }: { detail: Event }) {
+  const parsed = z
+    .object({
+      kind: z.enum(["keyboard", "mouse", "monitor"]),
+      change: z.enum([
+        "attached",
+        "removed",
+        "queue_overflow",
+        "unavailable",
+        "restored",
+      ]),
+      observed_at: z.number(),
+    })
+    .safeParse(detail.detail);
+  if (!parsed.success) return null;
+  const e = parsed.data;
+  return (
+    <p>
+      接收时位置 {detail.target} ·{" "}
+      {{ keyboard: "键盘", mouse: "鼠标", monitor: "外设监测" }[e.kind]} ·{" "}
+      {
+        {
+          attached: "已接入",
+          removed: "已拔出",
+          queue_overflow: "缓冲已满，请现场核对",
+          unavailable: "监测不可用，请现场核对",
+          restored: "监测已恢复",
+        }[e.change]
+      }{" "}
+      · 设备采样时间 {new Date(e.observed_at * 1000).toLocaleString()}
+    </p>
   );
 }

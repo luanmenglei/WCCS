@@ -273,12 +273,7 @@ fn save_result(
     Ok(receipt)
 }
 pub fn worker(path: &Path, test_mode: bool, stop: Arc<AtomicBool>) {
-    let Ok(client) = Client::builder()
-        .timeout(Duration::from_secs(8))
-        .connect_timeout(Duration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
+    let Ok(client) = crate::discovery::client(path, 8, 3) else {
         return;
     };
     let mut cursors = std::collections::HashMap::new();
@@ -299,10 +294,7 @@ pub fn worker(path: &Path, test_mode: bool, stop: Arc<AtomicBool>) {
     }
 }
 pub fn simulate_once(path: &Path) -> Result<()> {
-    let client = Client::builder()
-        .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let client = crate::discovery::client(path, 8, 8)?;
     cycle(
         &client,
         path,

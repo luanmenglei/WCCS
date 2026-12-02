@@ -24,6 +24,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/019_review.sql"),
     include_str!("../migrations/020_operator_workflows.sql"),
     include_str!("../migrations/021_maintenance_grants.sql"),
+    include_str!("../migrations/022_named_seats.sql"),
 ];
 pub(crate) const SCHEMA_VERSION: i32 = MIGRATIONS.len() as i32;
 

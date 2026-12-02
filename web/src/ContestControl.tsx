@@ -1,3 +1,4 @@
+import { ArtifactPicker } from "./ArtifactPicker";
 import { useEffect, useState } from "react";
 import { z } from "zod";
 import { api, type Mutation } from "./api";
@@ -6,14 +7,6 @@ import type { Snapshot } from "./contracts";
 import { Seats } from "./Seats";
 import { skipLabels } from "./waiting-model";
 
-const desktopCatalog = z.object({
-  artifacts: z.array(
-    z.object({
-      ready: z.boolean(),
-      manifest: z.object({ id: z.string(), name: z.string() }),
-    }),
-  ),
-});
 const previewSchema = z.object({
   preview_token: z.string(),
   remote: z.object({ phase: z.string(), revision: z.number() }),
@@ -44,6 +37,7 @@ const jobsSchema = z.object({
       results: z
         .object({
           armed: z.boolean().optional(),
+          arm_pending: z.boolean().optional(),
           remote: z
             .union([
               z.string(),
@@ -66,6 +60,8 @@ const jobsSchema = z.object({
             .array(
               z.object({
                 device_id: z.string(),
+                seat_label: z.string().nullish(),
+                updated_at: z.number().optional(),
                 stage: z.string(),
                 report: z
                   .object({ actual: z.object({ detail: z.string() }) })
@@ -104,7 +100,7 @@ const details: Record<string, string> = {
   desktop_failed_review_required: "部分桌面执行失败，请核对逐机结果",
   contest_desktop_ready: "已核对开赛桌面文件",
   contest_desktop_failed:
-    "桌面准备失败，请核对镜像文件名、同名项目、资料完整性和文件占用",
+    "桌面准备失败，请核对文件名、资料完整性和占用。若设备身份目录有 desktop-image/pending.json，按清单核对未恢复文件",
   desktop_timeout_review_required: "桌面回执超时，请核对实际状态",
   server_restarted_review_required: "服务重启已中断安排，请重新核对并操作",
   restore_start_pending: "已停止本地调度，等待恢复评测端原设置",
@@ -149,25 +145,6 @@ export function ContestControl({
   const [action, setAction] = useState("pause");
   const [imageNames, setImageNames] = useState("");
   const [artifactIds, setArtifactIds] = useState<string[]>([]);
-  const [materials, setMaterials] = useState<{ id: string; name: string }[]>(
-    [],
-  );
-  useEffect(() => {
-    if (action !== "start" || !access.manage) return;
-    let active = true;
-    void api("distribution")
-      .then((value) => {
-        const artifacts = desktopCatalog.parse(value).artifacts;
-        if (active)
-          setMaterials(artifacts.filter((a) => a.ready).map((a) => a.manifest));
-      })
-      .catch((e) => {
-        if (active) setError(String(e));
-      });
-    return () => {
-      active = false;
-    };
-  }, [action, access.manage]);
   const [at, setAt] = useState("");
   const [duration, setDuration] = useState(900);
   const [preview, setPreview] = useState<z.infer<typeof previewSchema> | null>(
@@ -303,23 +280,14 @@ export function ContestControl({
               在<a href="#/distribution">文件分发</a>
               中上传资料后，在这里勾选要放到桌面的文件。开赛时客户端会下载并校验所选资料。
             </p>
-            {materials.map((m) => (
-              <label key={m.id}>
-                <input
-                  type="checkbox"
-                  checked={artifactIds.includes(m.id)}
-                  onChange={(e) => {
-                    setArtifactIds(
-                      e.target.checked
-                        ? [...artifactIds, m.id]
-                        : artifactIds.filter((id) => id !== m.id),
-                    );
-                    invalidate();
-                  }}
-                />
-                {m.name} <small>{m.id.slice(0, 8)}</small>
-              </label>
-            ))}
+            <ArtifactPicker
+              multiple
+              selected={artifactIds}
+              onSelect={(ids) => {
+                setArtifactIds(ids);
+                invalidate();
+              }}
+            />
             <p>
               开赛后桌面只显示清单内的文件和入口。留空表示清空桌面上的文件项目。
             </p>
@@ -518,9 +486,33 @@ export function ContestControl({
                     )}
                 </td>
                 <td>
+                  {job.results.reports && (
+                    <p>
+                      已完成{" "}
+                      {
+                        job.results.reports.filter(
+                          (r) => r.stage === "succeeded",
+                        ).length
+                      }{" "}
+                      / {job.results.reports.length} 台
+                    </p>
+                  )}
                   {job.results.reports?.map((report) => (
                     <div key={report.device_id}>
-                      {report.device_id} · {report.stage}
+                      {report.seat_label ?? report.device_id} ·{" "}
+                      {(
+                        {
+                          pending: "等待领取",
+                          accepted: "已接收",
+                          executing: "执行中",
+                          succeeded: "完成",
+                          failed: "失败",
+                          cancelled: "已取消",
+                          expired: "已过期",
+                        } as Record<string, string>
+                      )[report.stage] ?? report.stage}{" "}
+                      {report.updated_at &&
+                        new Date(report.updated_at * 1000).toLocaleTimeString()}
                       {report.report &&
                         details[report.report.actual.detail] &&
                         ` · ${details[report.report.actual.detail]}`}
@@ -529,7 +521,8 @@ export function ContestControl({
                 </td>
                 <td>
                   {(job.stage === "scheduled" ||
-                    (job.stage === "interrupted" && job.results.armed)) && (
+                    (["failed", "interrupted"].includes(job.stage) &&
+                      (job.results.armed || job.results.arm_pending))) && (
                     <button
                       disabled={disabled || busy || !access.manage}
                       onClick={() =>
@@ -539,16 +532,18 @@ export function ContestControl({
                             {
                               request_id: crypto.randomUUID(),
                               job_id: job.id,
-                              restore_start: job.results.armed === true,
+                              restore_start: !!(
+                                job.results.armed || job.results.arm_pending
+                              ),
                             },
-                            job.results.armed
+                            job.results.armed || job.results.arm_pending
                               ? "已取消安排并恢复评测端原开赛和提交设置"
                               : "比赛安排已取消",
                           );
                         })
                       }
                     >
-                      {job.results.armed
+                      {job.results.armed || job.results.arm_pending
                         ? "取消并恢复评测端原设置"
                         : "取消安排"}
                     </button>

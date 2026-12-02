@@ -94,3 +94,128 @@ pub(crate) async fn ready(State(app): State<App>) -> (StatusCode, Json<Value>) {
         Json(json!({"service":"wccs","ready":ready})),
     )
 }
+
+/// Inclusive usable host range. /31 and /32 have no reserved edge addresses.
+pub(crate) fn ipv4_network(value: &str) -> crate::ApiResult<(u32, u32)> {
+    let invalid = || crate::ApiError::bad("请输入规范的 IPv4 CIDR，例如 10.20.0.0/16");
+    let (address, length) = value.split_once('/').ok_or_else(invalid)?;
+    let ip = address
+        .parse::<std::net::Ipv4Addr>()
+        .map_err(|_| invalid())?;
+    let bits: u32 = length.parse().map_err(|_| invalid())?;
+    if bits == 0 || bits > 32 || ip.octets()[0] == 0 || ip.octets()[0] >= 224 {
+        return Err(invalid());
+    }
+    let mask = u32::MAX << (32 - bits);
+    let base = u32::from(ip) & mask;
+    let end = base | !mask;
+    if base < 1 << 24 || end >= u32::from(std::net::Ipv4Addr::new(224, 0, 0, 0)) {
+        return Err(invalid());
+    }
+    let edge = u32::from(bits < 31);
+    Ok((base + edge, end - edge))
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Announce {
+    request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    room_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<u32>,
+}
+
+pub(crate) async fn announce(
+    State(app): State<App>,
+    headers: axum::http::HeaderMap,
+    Json(input): Json<Announce>,
+) -> crate::ApiResult<Json<Value>> {
+    use crate::{ApiError, auth, management};
+    use std::net::Ipv4Addr;
+    let session = auth::admin(&app, &headers, true).await?;
+    if !wccs_protocol::valid_id(&input.request_id)
+        || input
+            .room_id
+            .as_ref()
+            .is_some_and(|id| !wccs_protocol::valid_id(id))
+    {
+        return Err(ApiError::bad("请求或机房编号无效"));
+    }
+    let mut db = app.db.lock().await?;
+    let tx = db.transaction().await?;
+    auth::authorize(&tx, &session, auth::Permission::Admin)
+        .await?
+        .global()?;
+    let payload = json!(input);
+    if let Some(result) =
+        management::previous(&tx, &input.request_id, "site_discovery", &payload).await?
+    {
+        return Ok(Json(result));
+    }
+    let addresses: Vec<Ipv4Addr> =
+        match (&input.room_id, input.version, &input.network, input.offset) {
+            (None, None, Some(network), offset) => {
+                let (first, last) = ipv4_network(network)?;
+                let count = last - first + 1;
+                let offset = offset.unwrap_or(0);
+                if count > 65536 || offset >= count || !offset.is_multiple_of(256) {
+                    return Err(ApiError::bad(
+                        "发现范围最大 /16，批次起点须为范围内的 256 倍数",
+                    ));
+                }
+                (first + offset..=(first + offset + 255).min(last))
+                    .map(Ipv4Addr::from)
+                    .collect()
+            }
+            (Some(room), Some(version), None, None) => {
+                if tx
+                    .query_opt(
+                        "SELECT 1 FROM rooms WHERE id=$1 AND version=$2",
+                        &[room, &version],
+                    )
+                    .await?
+                    .is_none()
+                {
+                    return Err(ApiError::conflict("机房已变化，请刷新后核对地址"));
+                }
+                let rows = tx
+                .query(
+                    "SELECT expected_ip FROM seats WHERE room_id=$1 AND expected_ip IS NOT NULL",
+                    &[room],
+                )
+                .await?;
+                if rows.is_empty() {
+                    return Err(ApiError::bad("请填写发现网段，或选择已配置座位 IP 的机房"));
+                }
+                rows.iter()
+                    .map(|r| r.get::<_, String>(0).parse())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| ApiError::bad("座位 IPv4 地址无效"))?
+            }
+            _ => return Err(ApiError::bad("请指定发现网段或已保存的机房")),
+        };
+    if addresses
+        .iter()
+        .any(|ip| ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast())
+    {
+        return Err(ApiError::bad("机房需要单播座位地址"));
+    }
+    let socket = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .await
+        .map_err(|_| ApiError::new(503, "发现通知套接字不可用"))?;
+    for ip in &addresses {
+        socket
+            .send_to(b"WCCS-DISCOVER/1", (*ip, 48731))
+            .await
+            .map_err(|_| ApiError::new(503, "部分通知可能已发送，请核对机房网络并重试"))?;
+    }
+    let result = json!({"sent":addresses.len(),"room_id":input.room_id});
+    management::record(&tx, &input.request_id, "site_discovery", &payload, &result).await?;
+    tx.commit().await?;
+    Ok(Json(result))
+}

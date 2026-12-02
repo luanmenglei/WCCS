@@ -6,7 +6,9 @@ Linux 上的 Rust 服务端与 PostgreSQL 保存比赛、设备及操作回执�
 
 ## 当前状态
 
-主线已实现 schema 20、单活动控制器和服务器接管预检。最近一次现场服务端发布记录为 2026-11-18 的 schema 19。新版已在开发机完成双进程接管与浏览器验证，两台 Linux 主机的实际切换、机房镜像重启和全场演练仍待完成。[路线图与交接](docs/roadmap.md)
+当前版本使用数据库 schema 22。管理员可以先下发信任赛场 CA 的 Windows 客户端，待服务器地址确定后，在管理台输入 CIDR 发现设备。审核通过的镜像设备按 Windows 机器名中的机房前缀和座号匹配座位。已有机房可以继续使用逐座固定 IP。[免固定 IP 部署手册](docs/tasks/site-discovery.md)
+
+最近一次现场服务端发布记录为 2026-11-18 的 schema 19。schema 22 已通过本地 PostgreSQL、浏览器和 300 台模拟客户端验证。两台 Linux 主机的实际切换、机房镜像重启及跨机房网络仍待现场演练。[路线图与交接](docs/roadmap.md)
 
 ## 部署与值班
 
@@ -14,6 +16,7 @@ Linux 上的 Rust 服务端与 PostgreSQL 保存比赛、设备及操作回执�
 
 | 要做的事 | 从这里开始 |
 | --- | --- |
+| 服务器 IP 未定，生成赛场信任材料、打包客户端和通知机房 | [免固定 IP 部署手册](docs/tasks/site-discovery.md) |
 | 首次部署 Linux 服务、配置 HTTPS、备份数据库 | [Linux 部署说明](docs/tasks/linux-deployment.md) |
 | 准备候选服务器、切换、回退或处理入口不可用 | [服务器切换手册](docs/tasks/server-cutover.md) |
 | 制作统一镜像、处理克隆后注册和复原 | [母机与镜像部署手册](docs/tasks/image-deployment-field-guide.md) |

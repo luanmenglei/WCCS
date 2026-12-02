@@ -132,6 +132,142 @@ fn observation() -> Value {
 
 #[tokio::test]
 #[ignore = "requires WCCS_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn site_discovery_uses_confirmed_room_without_opening_enrollment() {
+    let f = Fixture::new().await;
+    let listener = tokio::net::UdpSocket::bind(("127.0.0.19", 48731))
+        .await
+        .unwrap();
+    f.db.batch_execute("UPDATE control_devices SET connected=false; UPDATE seats SET expected_ip=NULL; UPDATE seats SET expected_ip='127.0.0.19' WHERE id='seat-1'").await.unwrap();
+    let request = json!({"request_id":token(),"room_id":"room","version":1});
+    let mut stale = request.clone();
+    stale["version"] = json!(0);
+    assert_eq!(f.admin.post("site-discovery", &stale).await.status(), 409);
+    assert_eq!(
+        Client::new()
+            .post(format!("{}/api/site-discovery", f.admin.url))
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let result = expect_ok(f.admin.post("site-discovery", &request).await).await;
+    assert_eq!(result["sent"], 1);
+    let mut buf = [0; 64];
+    let n = tokio::time::timeout(Duration::from_secs(2), listener.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"WCCS-DISCOVER/1");
+    assert_eq!(
+        expect_ok(f.admin.post("site-discovery", &request).await).await,
+        result
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.recv(&mut buf))
+            .await
+            .is_err()
+    );
+    assert_eq!(f.admin.state().await["registration_window"]["open"], false);
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires WCCS_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn named_seats_use_approved_names_with_optional_network() {
+    let f = Fixture::new().await;
+    let mut room = room_input("new-room", 1, 1);
+    room["binding"] = json!({"prefix":"lab-503","network":null});
+    let preview = expect_ok(f.admin.post("rooms/preview", &room).await).await;
+    room["preview_token"] = preview["preview_token"].clone();
+    expect_ok(f.admin.post("rooms/save", &room).await).await;
+    f.db.batch_execute(
+        "UPDATE control_devices SET connected=false;
+        UPDATE registration_window SET closes_at=9999999999;
+        UPDATE devices SET name='LAB-503-001' WHERE id='device-2'",
+    )
+    .await
+    .unwrap();
+    let id = wccs_protocol::image_device_id("LAB-503-001").unwrap();
+    let credential = token();
+    let request = json!({"machine_name":"LAB-503-001","registration":{"protocol_version":1,"device_id":id,"enrollment_token":token(),"device_token":credential}});
+    let application = expect_ok(f.admin.device("image-register", "", &request).await).await;
+    let state = f.admin.state().await;
+    let review = &state["image_applications"][0];
+    let approve = json!({"request_id":token(),"approve":true,"targets":[{"application_id":application["application_id"], "base_version":review["base_version"],"review_token":review["review_token"]}]});
+    expect_ok(f.admin.post("images/action", &approve).await).await;
+    let beat = json!({"protocol_version":1,"boot_id":"test","agent_version":"test","reported_ips":["198.51.100.42"]});
+    expect_ok(f.admin.device("heartbeat", &credential, &beat).await).await;
+    let state = f.admin.state().await;
+    let saved = state["seating"]["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "new-room")
+        .unwrap();
+    let seat = &saved["seats"][0];
+    assert_eq!(seat["devices"], json!([id]));
+    assert_eq!(seat["status"], "online");
+    assert_eq!(seat["bound_ip"], "127.0.0.1");
+
+    room["base_version"] = json!(1);
+    room["request_id"] = json!(token());
+    room["binding"]["network"] = json!("192.0.2.0/24");
+    let preview = expect_ok(f.admin.post("rooms/preview", &room).await).await;
+    assert_eq!(
+        preview["changes"][0]["incoming_devices"][0]["binding_issue"],
+        "outside_range"
+    );
+    room["preview_token"] = preview["preview_token"].clone();
+    expect_ok(f.admin.post("rooms/save", &room).await).await;
+    let scope: Option<Vec<String>> =
+        f.db.query_one("SELECT device_room_scope($1)", &[&id])
+            .await
+            .unwrap()
+            .get(0);
+    assert!(scope.is_none());
+    let mut overlap = room_input("other-room", 1, 1);
+    overlap["binding"] = json!({"prefix":"OTHER","network":"192.0.2.128/25"});
+    assert_eq!(f.admin.post("rooms/preview", &overlap).await.status(), 409);
+
+    f.db.execute("UPDATE rooms SET ip_network=NULL WHERE id='new-room'", &[])
+        .await
+        .unwrap();
+    f.db.execute(
+        "UPDATE devices SET observed_ip='127.0.0.1' WHERE id='device-2'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let issue: String =
+        f.db.query_one(
+            "SELECT issue FROM seat_candidates WHERE room_id='new-room'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(issue, "duplicate_ip");
+    let listener = tokio::net::UdpSocket::bind(("127.0.0.27", 48731))
+        .await
+        .unwrap();
+    let batch = json!({"request_id":token(),"network":"127.0.0.27/32","offset":0});
+    assert_eq!(
+        expect_ok(f.admin.post("site-discovery", &batch).await).await["sent"],
+        1
+    );
+    let mut packet = [0; 32];
+    let length = tokio::time::timeout(Duration::from_secs(2), listener.recv(&mut packet))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&packet[..length], b"WCCS-DISCOVER/1");
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires WCCS_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
 async fn shutdown_uses_live_machine_grant_at_login_screen() {
     let f = Fixture::new().await;
     let mut ws = socket_for(&f.admin, &f.credential, "device-1").await;
@@ -1070,7 +1206,7 @@ async fn standby_check_and_readiness_do_not_take_control() {
     );
     assert_eq!(f.admin.get("health").await.status(), 200);
     assert_eq!(f.admin.get("ready").await.status(), 503);
-    f.db.batch_execute("UPDATE schema_version SET version=21")
+    f.db.batch_execute("UPDATE schema_version SET version=22")
         .await
         .unwrap();
     assert_eq!(f.admin.get("ready").await.status(), 200);
@@ -1376,6 +1512,46 @@ async fn pause_tracks_assignment_and_login_limits_track_source() {
             .unwrap()
             .status(),
         200
+    );
+    ws.close(None).await.unwrap();
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires WCCS_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn peripheral_notifications_keep_seat_scope_and_deduplicate_retries() {
+    let f = Fixture::new().await;
+    let mut ws = socket_for(&f.admin, &f.credential, "device-1").await;
+    poll(&mut ws, &observation()).await.unwrap();
+    let mut batch = json!({"instance_id":"host-one","events":[{"id":"plug-one","kind":"mouse","change":"removed","observed_at":2},{"id":"plug-two","kind":"mouse","change":"attached","observed_at":3}]});
+    for _ in 0..2 {
+        assert_eq!(
+            expect_ok(f.admin.device("peripherals", &f.credential, &batch).await).await["accepted"],
+            2
+        );
+    }
+    let list = expect_ok(f.admin.get("events?operation=peripheral_changed").await).await;
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["target"], "合成机房 / 1");
+    assert_eq!(items[0]["room_ids"], json!(["room"]));
+    let id = items[0]["id"].as_str().unwrap().parse::<i64>().unwrap();
+    expect_ok(f.admin.post("events/action",&json!({"request_id":token(),"event_id":id,"version":0,"status":"resolved","note":"已更换鼠标，指针与存储限制核验通过"})).await).await;
+    batch["events"][0]["change"] = json!("attached");
+    assert_eq!(
+        f.admin
+            .device("peripherals", &f.credential, &batch)
+            .await
+            .status(),
+        409
+    );
+    batch["instance_id"] = json!("previous-host");
+    assert_eq!(
+        f.admin
+            .device("peripherals", &f.credential, &batch)
+            .await
+            .status(),
+        409
     );
     ws.close(None).await.unwrap();
     f.finish().await;

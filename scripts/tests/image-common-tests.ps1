@@ -94,6 +94,13 @@ $changed.install_directory = $Root
 $rejected = $false
 try { Remove-ImageMotherMaterial $cleanupPath $changed } catch { $rejected = $true }
 if (-not $rejected -or -not (Test-Path -LiteralPath $cleanupRoot)) { throw 'cleanup_conflict_not_preserved' }
+$desktopJournal = Join-Path $cleanupRoot 'data/device.desktop-image/pending.json'
+New-Item -ItemType Directory -Path (Split-Path -Parent $desktopJournal) -Force | Out-Null
+[IO.File]::WriteAllText($desktopJournal, '{}')
+$rejected = $false
+try { Remove-ImageMotherMaterial $cleanupPath $cleanup } catch { $rejected = $_.Exception.Message -eq 'mother_desktop_recovery_pending' }
+if (-not $rejected -or -not (Test-Path -LiteralPath $cleanupState)) { throw 'incomplete_desktop_removed_during_seal' }
+Remove-Item -LiteralPath $desktopJournal
 Remove-ImageMotherMaterial $cleanupPath $cleanup
 Remove-ImageMotherMaterial $cleanupPath $cleanup
 if ((Test-Path -LiteralPath $cleanupRoot) -or (Test-Path -LiteralPath $cleanupState)) { throw 'cleanup_retry_failed' }

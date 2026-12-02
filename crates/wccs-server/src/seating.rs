@@ -18,6 +18,8 @@ pub struct SeatInput {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoomWrite {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<RoomBinding>,
     request_id: String,
     base_version: i64,
     id: String,
@@ -30,6 +32,31 @@ pub struct RoomWrite {
     seats: Vec<SeatInput>,
     #[serde(default)]
     preview_token: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RoomBinding {
+    prefix: String,
+    network: Option<String>,
+}
+
+impl RoomBinding {
+    fn validate(&self) -> ApiResult<()> {
+        if self.prefix.is_empty()
+            || self.prefix.len() > 61
+            || !self
+                .prefix
+                .split('-')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            return Err(ApiError::bad("机器名前缀应由字母、数字和连字符组成"));
+        }
+        if let Some(network) = &self.network {
+            crate::deployment::ipv4_network(network)?;
+        }
+        Ok(())
+    }
 }
 
 fn validate(input: &RoomWrite) -> ApiResult<()> {
@@ -48,6 +75,12 @@ fn validate(input: &RoomWrite) -> ApiResult<()> {
         return Err(ApiError::bad(
             "机房字段无效，每边 1～50，最多 500 个座位，起始号 0～1000000",
         ));
+    }
+    if let Some(rule) = &input.binding {
+        rule.validate()?;
+        if input.seats.iter().any(|s| s.expected_ip.is_some()) {
+            return Err(ApiError::bad("按机器名匹配时，座位不需要固定 IP"));
+        }
     }
     if input.seats.len() != (input.rows * input.columns) as usize {
         return Err(ApiError::bad("座位数量与矩形尺寸不一致"));
@@ -125,10 +158,10 @@ pub(crate) async fn lock(tx: &Transaction<'_>) -> ApiResult<i64> {
 pub(crate) async fn snapshot(tx: &Transaction<'_>) -> ApiResult<Value> {
     let device_rows = tx
         .query(
-            "SELECT id, peer_ip, observed_ip, address_source, reported_ips, previous_ip,
+            "SELECT d.id, a.machine_name, peer_ip, d.observed_ip, address_source, reported_ips, previous_ip,
                 address_version, needs_review, excluded, last_seen, lifecycle,
-                credential_hash IS NOT NULL AS registered
-         FROM devices ORDER BY id",
+                d.credential_hash IS NOT NULL AS registered
+         FROM devices d LEFT JOIN image_applications a ON a.id=d.application_id AND a.device_id=d.id AND a.status='approved' ORDER BY d.id",
             &[],
         )
         .await?;
@@ -138,6 +171,7 @@ pub(crate) async fn snapshot(tx: &Transaction<'_>) -> ApiResult<Value> {
             let seen: Option<i64> = row.get("last_seen");
             json!({
                 "id": row.get::<_,String>("id"),
+                "machine_name": row.get::<_,Option<String>>("machine_name"),
                 "peer_ip": row.get::<_,Option<String>>("peer_ip"),
                 "observed_ip": row.get::<_,Option<String>>("observed_ip"),
                 "address_source": row.get::<_,Option<String>>("address_source"),
@@ -152,6 +186,25 @@ pub(crate) async fn snapshot(tx: &Transaction<'_>) -> ApiResult<Value> {
             })
         })
         .collect();
+    let mut candidates =
+        std::collections::HashMap::<String, Vec<(String, Option<String>, Option<String>)>>::new();
+    for row in tx
+        .query(
+            "SELECT seat_id,device_id,observed_ip,issue FROM seat_candidates ORDER BY device_id",
+            &[],
+        )
+        .await?
+    {
+        candidates
+            .entry(row.get(0))
+            .or_default()
+            .push((row.get(1), row.get(2), row.get(3)));
+    }
+    let online: HashSet<_> = devices
+        .iter()
+        .filter(|d| d["online"] == true)
+        .filter_map(|d| d["id"].as_str())
+        .collect();
     let seat_rows = tx
         .query(
             "SELECT id, room_id, row_index, column_index, number, expected_ip
@@ -163,27 +216,14 @@ pub(crate) async fn snapshot(tx: &Transaction<'_>) -> ApiResult<Value> {
         .iter()
         .map(|row| {
             let ip: Option<String> = row.get("expected_ip");
-            let matches: Vec<&Value> = devices
-                .iter()
-                .filter(|device| {
-                    ip.is_some()
-                        && device["observed_ip"].as_str() == ip.as_deref()
-                        && device["registered"] == true
-                        && device["excluded"] == false
-                })
-                .collect();
-            let status = if matches.len() > 1
-                || matches.iter().any(|device| device["needs_review"] == true)
-            {
-                "conflict"
-            } else if let Some(device) = matches.first() {
-                if device["online"] == true {
-                    "online"
-                } else {
-                    "offline"
-                }
-            } else {
-                "unbound"
+            let id: String = row.get("id");
+            let matches = candidates.remove(&id).unwrap_or_default();
+            let issue = if matches.len() > 1 { Some("duplicate_seat") } else { matches.first().and_then(|m| m.2.as_deref()) };
+            let status = match matches.first() {
+                None => "unbound",
+                Some(_) if issue.is_some() => "conflict",
+                Some(m) if online.contains(m.0.as_str()) => "online",
+                Some(_) => "offline",
             };
             json!({
                 "id": row.get::<_,String>("id"),
@@ -193,12 +233,17 @@ pub(crate) async fn snapshot(tx: &Transaction<'_>) -> ApiResult<Value> {
                 "number": row.get::<_,i32>("number"),
                 "expected_ip": ip,
                 "status": status,
-                "devices": matches.iter().map(|device| device["id"].clone()).collect::<Vec<_>>(),
+                "binding_issue": issue,
+                "bound_ip": matches.first().filter(|_| issue.is_none()).and_then(|m| m.1.as_deref()),
+                "devices": matches.iter().map(|m| &m.0).collect::<Vec<_>>(),
             })
         })
         .collect();
     let room_rows = tx
-        .query("SELECT * FROM rooms ORDER BY name,id", &[])
+        .query(
+            "SELECT *,ip_network::text AS network FROM rooms ORDER BY name,id",
+            &[],
+        )
         .await?;
     let rooms: Vec<Value> = room_rows
         .iter()
@@ -212,6 +257,7 @@ pub(crate) async fn snapshot(tx: &Transaction<'_>) -> ApiResult<Value> {
                 "start_number": row.get::<_,i32>("start_number"),
                 "numbering": row.get::<_,String>("numbering"),
                 "origin": row.get::<_,String>("origin"),
+                "binding": row.get::<_,Option<String>>("machine_prefix").map(|prefix| json!({"prefix":prefix,"network":row.get::<_,Option<String>>("network")})),
                 "version": row.get::<_,i64>("version"),
                 "seats": seats.iter().filter(|seat| seat["room_id"] == id).collect::<Vec<_>>(),
             })
@@ -233,6 +279,23 @@ async fn room_preview(tx: &Transaction<'_>, input: &RoomWrite) -> ApiResult<Valu
     }
     if old.is_none() && rooms.len() >= 100 {
         return Err(ApiError::bad("最多 100 间机房"));
+    }
+    let prefix = input
+        .binding
+        .as_ref()
+        .map(|r| r.prefix.to_ascii_uppercase());
+    let network = input.binding.as_ref().and_then(|r| r.network.as_deref());
+    let fixed: Vec<String> = input
+        .seats
+        .iter()
+        .filter_map(|s| s.expected_ip.clone())
+        .collect();
+    if tx.query_opt("SELECT 1 FROM rooms r WHERE r.id<>$1 AND (
+        r.machine_prefix=$2 OR r.ip_network && $3::text::inet::cidr
+        OR EXISTS (SELECT 1 FROM seats s WHERE s.room_id=r.id AND s.expected_ip::inet <<= $3::text::inet::cidr)
+        OR EXISTS (SELECT 1 FROM unnest($4::text[]) i WHERE i::inet <<= r.ip_network)) LIMIT 1",
+        &[&input.id,&prefix,&network,&fixed]).await?.is_some() {
+        return Err(ApiError::conflict("机器名前缀或专属网段与其他机房重叠"));
     }
     for room in rooms.iter().filter(|room| room["id"] != input.id) {
         for seat in room["seats"].as_array().unwrap() {
@@ -278,21 +341,27 @@ async fn room_preview(tx: &Transaction<'_>, input: &RoomWrite) -> ApiResult<Valu
             "不能移除待恢复的暂停座位，请先完成比赛恢复",
         ));
     }
+    let mut incoming_by_number = std::collections::HashMap::<i32, Vec<Value>>::new();
+    let by_id: std::collections::HashMap<_, _> = current["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| (d["id"].as_str().unwrap(), d))
+        .collect();
+    for row in tx.query("SELECT s.number,m.device_id,m.issue FROM jsonb_to_recordset($1) AS s(number integer,expected_ip text)
+        CROSS JOIN LATERAL match_seat($2,$3::text::inet::cidr,s.number,s.expected_ip,$4) m ORDER BY m.device_id",
+        &[&json!(input.seats),&prefix,&network,&input.id]).await? {
+        let id: String = row.get(1);
+        let mut device = by_id[id.as_str()].clone();
+        device["binding_issue"] = json!(row.get::<_, Option<String>>(2));
+        incoming_by_number.entry(row.get(0)).or_default().push(device);
+    }
     let mut changes = Vec::new();
     for seat in &input.seats {
         let previous = old_seats
             .iter()
             .find(|old| old["row"] == seat.row && old["column"] == seat.column);
-        let incoming: Vec<&Value> = current["devices"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|device| {
-                seat.expected_ip.is_some()
-                    && device["observed_ip"].as_str() == seat.expected_ip.as_deref()
-                    && device["excluded"] == false
-            })
-            .collect();
+        let incoming = incoming_by_number.remove(&seat.number).unwrap_or_default();
         changes.push(json!({
             "row": seat.row,
             "column": seat.column,
@@ -366,6 +435,16 @@ pub async fn save(
     }
     let version = input.base_version + 1;
     tx.execute("INSERT INTO rooms (id,name,rows,columns,start_number,numbering,origin,version) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO UPDATE SET name=$2,rows=$3,columns=$4,start_number=$5,numbering=$6,origin=$7,version=$8", &[&input.id,&input.name,&input.rows,&input.columns,&input.start_number,&input.numbering,&input.origin,&version]).await?;
+    let rule = input.binding.as_ref();
+    tx.execute(
+        "UPDATE rooms SET machine_prefix=$2,ip_network=$3::text::inet::cidr WHERE id=$1",
+        &[
+            &input.id,
+            &rule.map(|r| r.prefix.to_ascii_uppercase()),
+            &rule.and_then(|r| r.network.as_deref()),
+        ],
+    )
+    .await?;
     tx.execute(
         "DELETE FROM seats WHERE room_id=$1 AND (row_index >= $2 OR column_index >= $3)",
         &[&input.id, &input.rows, &input.columns],

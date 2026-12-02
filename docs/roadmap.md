@@ -1,14 +1,19 @@
 # 路线图与交接
 
-更新于 2026-11-28。
+更新于 2026-12-03。
 
 ## 当前基线
 
 | 范围 | 最近核对结果 | 证据 |
 | --- | --- | --- |
-| 主线代码 | 数据库 schema 21。维护任务绑定当前控制连接，管理台支持开赛桌面文件清单与统一关机 | [审查修复](tasks/project-review-2026-11-25.md) · [管理员操作走查](tasks/admin-workflows.md) |
+| 赛场发现 | 已在 Windows 回环验证客户端换 IP 后的 HTTPS 心跳与 WSS 控制轮询；管理台按座位发送和保持注册窗口原状态通过 Edge 与临时 PostgreSQL 验证。待 Windows 10 镜像、Linux 和跨机房网络联测 | [免固定 IP 部署](tasks/site-discovery.md) |
+| 主线代码 | 数据库 schema 22。机房按机器名识别座位，可选专属网段，按 CIDR 发现客户端。维护任务绑定当前控制连接，管理台支持开赛桌面文件清单与统一关机 | [审查修复](tasks/project-review-2026-11-25.md) · [管理员操作走查](tasks/admin-workflows.md) |
 | 已部署的 Linux 服务 | 最近一次部署记录为 2026-11-18 的 `f101380-review-1118.1`，数据库 schema 19。11 月 25 日的改动尚待部署 | [发布核验](tasks/project-review-2026-11-18.md) |
 | 机房实机 | 503-41 已验证登录、等待解除、部分维护及断网后恢复。C 盘复原后的批量身份审核、普通账户桌面与正式工具仍需代表机复核 | [单机记录](tasks/offline-client.md) · [统一镜像记录](tasks/image-deployment.md) |
+
+2026-12-03 在临时 PostgreSQL 上运行服务端 HTTP/WSS 集成测试（测试入口 `http`，`--ignored --test-threads=1`），30 项通过，含 300 个合成客户端并发控制用例。新增用例 `named_seats_use_approved_names_with_optional_network` 验证已批准机器名、未知机房网段、错误网段与重复 IP。Edge 配合真实回环服务验证按 CIDR 发现、保留关闭的注册窗口、创建只有前缀的机房和显示已匹配座位的来源 IP。Windows 客户端沿用此前的赛场包，Linux 与现场网络待联测。操作见[部署手册](tasks/site-discovery.md)。
+
+赛场发现的传输回归可用 `python scripts/tests/site-discovery-loopback.py --binaries <客户端解压目录>/image/package/bin` 重跑。测试独占本机回环 TCP 443 和发现用 UDP 48731，使用临时身份和临时证书。数据库用例 `site_discovery_uses_confirmed_room_without_opening_enrollment` 覆盖管理权限、机房版本、实际 UDP 报文与请求重放。
 
 2026-11-25 全项目审查记录了旧维护授权跨连接生效、Windows 服务分发路径不兼容、暂停期间名单修改释放桌面，以及大回执在认证前消耗资源等部署问题。schema 21 的修复、回归证据和待现场验证项见[审查记录](tasks/project-review-2026-11-25.md)。
 
@@ -21,6 +26,10 @@
 开机沿用设备认证上报和待命流程。新版管理台、服务端和 Windows 客户端已接入明确开赛的桌面文件清单及管理员统一关机。临时目录回归覆盖个人、公共桌面合并后的清单、同名资料替换、保留旧文件和部分失败回退。Edge 使用回环服务、合成设备及模拟评测端验证了开机无命令、开赛清单和下载授权、逐机回执后开放评测，以及统一关机预览和派发。Windows 实际关机、镜像复原与整场同时下载仍待现场验收。操作见[管理员操作走查](tasks/admin-workflows.md#镜像机房开赛与收场)。
 
 ## 下一次演练
+
+2026-12-02 的[部署与办赛流程审查](tasks/deployment-operations-review-2026-12-02.md)复现了立即开赛时评测端可能先行计时、母机入口依赖已到期 CA 无法本地恢复，以及镜像地址留空时的安装阻塞。演练前先核对测试入口的实际证书和全场资料传输预算。
+
+2026-12-02 的[审查与补全记录](tasks/capability-review-2026-12-02.md)包含定时开赛失败恢复、桌面移动日志、逐机实时回执、资料检索与按批次补发、键鼠插拔及处置。功能在开发分支验证，部署仍以表中的最近记录为准。用户明确本轮不进行现场验收。
 
 1. 在两台 Linux 主机演练预检、备份恢复、旧主机隔离和入口切换。核对 systemd、DOMjudge、重新登录及代表机回执，记录中断时间。[服务器切换手册](tasks/server-cutover.md)
 2. Windows 部署流程和目标机器待定，排除 503-41。若选用统一镜像，再在选定设备上核对封装、重启复原和重新注册。普通账户编译、提交和教学恢复仍待实机验证。[母机操作手册](tasks/image-deployment-field-guide.md) · [赛场操作手册](tasks/m3-m5-field-guide.md)

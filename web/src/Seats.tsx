@@ -1,3 +1,4 @@
+import { bindingIssues } from "./seating";
 import type { Mutation } from "./api";
 import { Health } from "./Health";
 import { healthAbnormal, healthStale, versionMismatch } from "./health-model";
@@ -68,6 +69,7 @@ export function Seats({
         [
           room.name,
           seat.number,
+          seat.bound_ip,
           seat.expected_ip,
           participantLabel(contest, seat.id),
           ...seat.devices,
@@ -281,7 +283,9 @@ export function Seats({
                   <td>
                     {seat.row + 1} 行 {seat.column + 1} 列
                   </td>
-                  <td className="mono">{seat.expected_ip ?? "未配置"}</td>
+                  <td className="mono">
+                    {seat.bound_ip ?? seat.expected_ip ?? "未配置"}
+                  </td>
                   <td>{seatStatusLabels[seat.status]}</td>
                   <td className="mono">{seat.devices.join("、") || "—"}</td>
                   <td>
@@ -355,7 +359,9 @@ export function Seats({
                                         "stale_health",
                                       ) && <small>健康数据已过期</small>}
                                       <small className="mono">
-                                        {seat.expected_ip ?? "IP 未配置"}
+                                        {seat.bound_ip ??
+                                          seat.expected_ip ??
+                                          "IP 未配置"}
                                       </small>
                                     </button>
                                     <label>
@@ -412,9 +418,15 @@ export function Seats({
               {detail.seat.row + 1} 行 {detail.seat.column + 1} 列
             </dd>
             <dt>预期 IP</dt>
-            <dd className="mono">{detail.seat.expected_ip ?? "未配置"}</dd>
+            <dd className="mono">
+              {detail.seat.bound_ip ?? detail.seat.expected_ip ?? "未配置"}
+            </dd>
             <dt>绑定状态</dt>
-            <dd>{seatStatusLabels[detail.seat.status]}</dd>
+            <dd>
+              {seatStatusLabels[detail.seat.status]}{" "}
+              {detail.seat.binding_issue &&
+                bindingIssues[detail.seat.binding_issue]}
+            </dd>
             <dt>座位 ID</dt>
             <dd className="mono">{detail.seat.id}</dd>
           </dl>

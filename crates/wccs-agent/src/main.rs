@@ -9,6 +9,8 @@ mod contest_policy;
 #[cfg(windows)]
 mod diagnostics;
 #[cfg(windows)]
+mod discovery;
+#[cfg(windows)]
 mod distribution;
 #[cfg(windows)]
 mod file_transaction;
@@ -33,6 +35,8 @@ mod login_native;
 mod login_windows;
 #[cfg(windows)]
 mod maintenance;
+#[cfg(windows)]
+mod peripherals;
 #[cfg(windows)]
 mod power;
 #[cfg(windows)]

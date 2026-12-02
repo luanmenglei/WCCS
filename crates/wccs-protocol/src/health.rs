@@ -63,3 +63,36 @@ impl Report {
                 .all(|v| v.observation.value().is_none_or(|n| *n <= 1024))
     }
 }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputDevice {
+    Keyboard,
+    Mouse,
+    Monitor,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputChange {
+    Attached,
+    Removed,
+    QueueOverflow,
+    Unavailable,
+    Restored,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeripheralEvent {
+    pub id: String,
+    pub kind: InputDevice,
+    pub change: InputChange,
+    pub observed_at: i64,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeripheralBatch {
+    pub instance_id: String,
+    pub events: Vec<PeripheralEvent>,
+}

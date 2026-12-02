@@ -8,6 +8,7 @@ $source = Join-Path $bundle 'image'
 Assert-ImageSealed $source
 $targetPath = Join-Path $bundle 'mother-target.json'
 $target = Read-ClientJson $targetPath
+if ([string]::IsNullOrWhiteSpace($target.server)) { $target.server = 'https://wccs-site.invalid' }
 $guid = (Get-ItemProperty 'HKLM:/SOFTWARE/Microsoft/Cryptography').MachineGuid
 Assert-ClientTarget $target.machine_name $target.machine_guid (Get-ImageMachineName) $guid
 $imageRoot = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WCCS-Image'

@@ -104,10 +104,7 @@ impl Download {
         let identity = serde_json::from_slice(&fs::read(path)?)?;
         let server = crate::connection::server(path, &identity).map_err(|e| e.to_string())?;
         Ok(Self {
-            client: reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(6))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+            client: crate::discovery::client(path, 6, 6)?,
             credential: crate::identity::credential(path, &identity).map_err(|e| e.to_string())?,
             url: format!("{server}/api/device/desktop-files/{}", command.command_id),
             device: command.device_id.clone(),
@@ -254,6 +251,8 @@ fn apply(
     {
         return Err("desktop_folder_scope_invalid".into());
     }
+    let journal_path = journal_path(identity);
+    recover_journal(&journal_path, &command.device_id, sid, account.0)?;
     let retained = profile.join(format!("WCCS-desktop-{}", wccs_protocol::token()));
     let staged = retained.join("materials");
     let old = retained.join("previous");
@@ -290,6 +289,8 @@ fn apply(
             staged: &staged,
         },
         &check,
+        &journal_path,
+        (&command.command_id, &command.device_id, sid),
         move_as_owner,
     )
 }
@@ -302,10 +303,178 @@ struct Locations<'a> {
     staged: &'a Path,
 }
 
+fn journal_path(identity: &Path) -> PathBuf {
+    identity
+        .with_extension("desktop-image")
+        .join("pending.json")
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DesktopJournal {
+    command: String,
+    device: String,
+    sid: String,
+    moves: Vec<DesktopMove>,
+    // Includes the pending rename. Recovery accepts either side of that rename.
+    #[serde(skip)]
+    attempted: usize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DesktopMove {
+    from: PathBuf,
+    to: PathBuf,
+    common: bool,
+    file: FileIdentity,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Eq, PartialEq)]
+struct FileIdentity {
+    volume: u32,
+    index: u64,
+    created: u64,
+    modified: u64,
+}
+
+fn identify(path: &Path) -> Result<Option<FileIdentity>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+        },
+    };
+    let handle = match fs::OpenOptions::new()
+        .access_mode(0x80)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the borrowed file handle and initialized writable output outlive the synchronous call.
+    unsafe {
+        GetFileInformationByHandle(HANDLE(handle.as_raw_handle()), &mut info)?;
+    }
+    let time = |t: windows::Win32::Foundation::FILETIME| {
+        (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+    };
+    Ok(Some(FileIdentity {
+        volume: info.dwVolumeSerialNumber,
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        created: time(info.ftCreationTime),
+        modified: time(info.ftLastWriteTime),
+    }))
+}
+
+impl DesktopJournal {
+    fn begin(&self, path: &Path) -> Result<()> {
+        if path.try_exists()? {
+            return Err("desktop_recovery_conflict".into());
+        }
+        self.save_position(path)?;
+        crate::local_state::persist(path, &serde_json::to_vec(self)?)
+            .map_err(|e| e.to_string().into())
+    }
+    fn save_position(&self, path: &Path) -> Result<()> {
+        let cursor = serde_json::to_vec(&(&self.command, self.attempted))?;
+        crate::local_state::persist(&path.with_file_name("position.json"), &cursor)
+            .map_err(|e| e.to_string().into())
+    }
+    fn load(path: &Path) -> Result<Option<Self>> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut journal: Self = serde_json::from_slice(&bytes)?;
+        let (command, attempted): (String, usize) =
+            serde_json::from_slice(&fs::read(path.with_file_name("position.json"))?)?;
+        if command != journal.command || attempted > journal.moves.len() {
+            return Err("desktop_journal_invalid".into());
+        }
+        journal.attempted = attempted;
+        Ok(Some(journal))
+    }
+    fn finish(path: &Path) -> Result<()> {
+        // Absence of the plan is the commit point. A leftover cursor is reset before the next plan.
+        fs::remove_file(path)?;
+        let _ = fs::remove_file(path.with_file_name("position.json"));
+        Ok(())
+    }
+    fn undo(
+        &mut self,
+        path: &Path,
+        move_entry: &impl Fn(&Path, &Path, bool) -> Result<()>,
+    ) -> Result<()> {
+        while self.attempted > 0 {
+            let entry = self
+                .moves
+                .get(self.attempted - 1)
+                .ok_or("desktop_journal_invalid")?;
+            let _from = guard_directory(entry.from.parent().ok_or("desktop_path_invalid")?, false)?;
+            let _to = guard_directory(entry.to.parent().ok_or("desktop_path_invalid")?, false)?;
+            let original = identify(&entry.from)?;
+            if original.as_ref() != Some(&entry.file) {
+                if original.is_some() || identify(&entry.to)?.as_ref() != Some(&entry.file) {
+                    return Err("desktop_recovery_conflict".into());
+                }
+                move_entry(&entry.to, &entry.from, entry.common)?;
+            }
+            self.attempted -= 1;
+            self.save_position(path)?;
+        }
+        Self::finish(path)
+    }
+}
+
+fn recover_journal(
+    path: &Path,
+    device: &str,
+    sid: &str,
+    token: windows::Win32::Foundation::HANDLE,
+) -> Result<()> {
+    let Some(mut journal) = DesktopJournal::load(path)? else {
+        return Ok(());
+    };
+    if journal.device != device || journal.sid != sid {
+        return Err("desktop_recovery_conflict".into());
+    }
+    journal.undo(path, &|from, to, common| {
+        if common {
+            move_entry(from, to)
+        } else {
+            login_windows::as_user(token, || move_entry(from, to))
+        }
+    })
+}
+
+// Try compensation before login recovery changes the account state. If its token
+// is unavailable, keep the journal for the next explicitly prepared ordinary account.
+pub fn recover_startup(identity: &Path) -> Result<()> {
+    let path = journal_path(identity);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let info: crate::identity::Identity = serde_json::from_slice(&fs::read(identity)?)?;
+    let (_, account) = login_native::maintenance_account(identity, &info.device_id)?;
+    recover_journal(
+        &path,
+        &info.device_id,
+        &login_windows::token_sid(account.0)?,
+        account.0,
+    )
+}
+
 fn reconcile(
     files: &DesktopFiles,
     dirs: Locations<'_>,
     check: &impl Fn() -> Result<()>,
+    journal_path: &Path,
+    binding: (&str, &str, &str),
     move_as_owner: impl Fn(&Path, &Path, bool) -> Result<()>,
 ) -> Result<()> {
     let Locations {
@@ -332,12 +501,32 @@ fn reconcile(
     for file in &files.materials {
         moves.push((staged.join(&file.name), private.join(&file.name), false));
     }
-    let mut completed = 0;
+    let mut journal = DesktopJournal {
+        command: binding.0.into(),
+        device: binding.1.into(),
+        sid: binding.2.into(),
+        attempted: 0,
+        moves: Vec::with_capacity(moves.len()),
+    };
+    for (from, to, common) in moves {
+        let file = identify(&from)?.ok_or("desktop_contents_changed")?;
+        journal.moves.push(DesktopMove {
+            from,
+            to,
+            common,
+            file,
+        });
+    }
+    journal.begin(journal_path)?;
     let result = (|| -> Result<()> {
-        for (from, to, common) in &moves {
+        for (index, entry) in journal.moves.iter().enumerate() {
             check()?;
-            move_as_owner(from, to, *common)?;
-            completed += 1;
+            if identify(&entry.from)?.as_ref() != Some(&entry.file) {
+                return Err("desktop_contents_changed".into());
+            }
+            journal.attempted = index + 1;
+            journal.save_position(journal_path)?;
+            move_as_owner(&entry.from, &entry.to, entry.common)?;
         }
         check()?;
         let actual: Vec<_> = entries(private)?
@@ -355,10 +544,11 @@ fn reconcile(
         Ok(())
     })();
     if result.is_err() {
-        // Undo only this attempt. A colliding or occupied file remains at its recovery location.
-        for (from, to, common) in moves[..completed].iter().rev() {
-            let _ = move_as_owner(to, from, *common);
-        }
+        journal
+            .undo(journal_path, &move_as_owner)
+            .map_err(|_| "desktop_recovery_conflict")?;
+    } else {
+        DesktopJournal::finish(journal_path)?;
     }
     result
 }
@@ -387,6 +577,58 @@ fn check_keep(
 mod tests {
     use super::*;
 
+    #[test]
+    fn process_exit_during_moves_preserves_new_files_and_recovers() -> Result<()> {
+        const CHILD: &str = "WCCS_DESKTOP_CRASH_FIXTURE";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let dirs = Locations {
+                private: &root.join("private"),
+                public: &root.join("public"),
+                old: &root.join("old"),
+                common_old: &root.join("common"),
+                staged: &root.join("staged"),
+            };
+            reconcile(
+                &DesktopFiles {
+                    keep: vec![],
+                    materials: vec![],
+                },
+                dirs,
+                &|| Ok(()),
+                &root.join("pending.json"),
+                ("job", "device", "sid"),
+                |from, to, _| {
+                    move_entry(from, to)?;
+                    std::process::exit(71);
+                },
+            )?;
+            panic!("child did not interrupt a move");
+        }
+        let root =
+            std::env::temp_dir().join(format!("wccs-desktop-crash-{}", wccs_protocol::token()));
+        for dir in ["private", "public", "old", "common", "staged"] {
+            fs::create_dir_all(root.join(dir))?;
+        }
+        let original = root.join("private/answer.cpp");
+        fs::write(&original, b"original")?;
+        fs::write(root.join("public/lecture.txt"), b"lesson")?;
+        let child=std::process::Command::new(std::env::current_exe()?).args(["--exact","contest_desktop::tests::process_exit_during_moves_preserves_new_files_and_recovers"]).env(CHILD,&root).status()?;
+        assert_eq!(child.code(), Some(71));
+        let path = root.join("pending.json");
+        let mut journal = DesktopJournal::load(&path)?.unwrap();
+        fs::write(&original, b"new work")?;
+        assert!(journal.undo(&path, &|a, b, _| move_entry(a, b)).is_err());
+        assert_eq!(fs::read(&original)?, b"new work");
+        assert_eq!(fs::read(root.join("old/answer.cpp"))?, b"original");
+        fs::rename(&original, root.join("private/saved.cpp"))?;
+        journal.undo(&path, &|a, b, _| move_entry(a, b))?;
+        assert_eq!(fs::read(&original)?, b"original");
+        assert_eq!(fs::read(root.join("private/saved.cpp"))?, b"new work");
+        assert!(!path.exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
     #[test]
     fn unpublished_file_is_downloaded_and_checked_before_use() -> Result<()> {
         let root = std::env::temp_dir().join(format!("wccs-download-{}", wccs_protocol::token()));
@@ -474,19 +716,43 @@ mod tests {
         assert!(files.valid());
         let mut bad = files.clone();
         bad.keep.push("missing".into());
-        assert!(reconcile(&bad, dirs(), &|| Ok(()), |a, b, _| move_entry(a, b)).is_err());
         assert!(
-            reconcile(&files, dirs(), &|| Ok(()), |a, b, _| {
-                if a.parent() == Some(staged.as_path()) {
-                    return Err("synthetic_failure".into());
+            reconcile(
+                &bad,
+                dirs(),
+                &|| Ok(()),
+                &root.join("pending.json"),
+                ("job", "device", "sid"),
+                |a, b, _| move_entry(a, b)
+            )
+            .is_err()
+        );
+        assert!(
+            reconcile(
+                &files,
+                dirs(),
+                &|| Ok(()),
+                &root.join("pending.json"),
+                ("job", "device", "sid"),
+                |a, b, _| {
+                    if a.parent() == Some(staged.as_path()) {
+                        return Err("synthetic_failure".into());
+                    }
+                    move_entry(a, b)
                 }
-                move_entry(a, b)
-            })
+            )
             .is_err()
         );
         assert_eq!(fs::read(private.join("说明.pdf"))?, b"old pdf");
         assert!(public.join("课程/unit.txt").is_file());
-        reconcile(&files, dirs(), &|| Ok(()), |a, b, _| move_entry(a, b))?;
+        reconcile(
+            &files,
+            dirs(),
+            &|| Ok(()),
+            &root.join("pending.json"),
+            ("job", "device", "sid"),
+            |a, b, _| move_entry(a, b),
+        )?;
         assert_eq!(entries(private)?, vec!["说明.pdf"]);
         assert_eq!(fs::read(private.join("说明.pdf"))?, b"pdf");
         assert_eq!(entries(public)?, vec!["编辑器.lnk"]);

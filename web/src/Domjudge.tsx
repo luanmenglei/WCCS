@@ -335,8 +335,9 @@ export function Domjudge({
                     {binding &&
                       (binding.remote_contest_id !== remoteContest ||
                         binding.ip !==
-                          seatMap.get(participant.seat_id ?? "")
-                            ?.expected_ip) && (
+                          (seatMap.get(participant.seat_id ?? "")?.bound_ip ??
+                            seatMap.get(participant.seat_id ?? "")
+                              ?.expected_ip)) && (
                         <strong>
                           {" "}
                           ·{" "}

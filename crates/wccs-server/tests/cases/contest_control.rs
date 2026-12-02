@@ -68,6 +68,37 @@ async fn contest_schedule_cancel_replay_and_restart() {
             .status(),
         409
     );
+    // Live progress is read from the already-durable per-seat commands.
+    f.db.execute("INSERT INTO contest_control_jobs(id,actor_id,actor_version,stage,execute_at,payload,plan,results,created_at,updated_at)
+        VALUES('progress-probe',$1,1,'running',0,$2,'{}','{\"desktop\":{}}',1,1)", &[&actor,&input]).await.unwrap();
+    f.db.execute("INSERT INTO waiting_commands(id,request_id,device_id,actor_id,actor_version,room_ids,contest_id,generation,instance_id,session_key,expires_at,command,stage,updated_at)
+        SELECT 'probe-'||n,'cc-progress-probe','device-'||n,$1,1,ARRAY['room'],'contest',1,'host-one','session-one',9999999999,
+        jsonb_build_object('identity',jsonb_build_object('seat_label','Desk '||n)),CASE WHEN n=3 THEN 'executing' ELSE 'succeeded' END,123 FROM generate_series(1,3)n",&[&actor]).await.unwrap();
+    let page = expect_ok(f.admin.get("contest-control?contest_id=contest").await).await;
+    let running = page["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["id"] == "progress-probe")
+        .unwrap();
+    let reports = running["results"]["reports"].as_array().unwrap();
+    assert_eq!(
+        reports.iter().filter(|r| r["stage"] == "succeeded").count(),
+        2
+    );
+    assert!(reports.iter().any(|r| r["seat_label"] == "Desk 3"
+        && r["stage"] == "executing"
+        && r["updated_at"] == 123));
+    f.db.execute("UPDATE contest_control_jobs SET stage='failed',results=jsonb_build_object('armed',true) WHERE id='progress-probe'",&[]).await.unwrap();
+    let response = f
+        .admin
+        .post(
+            "contest-control/cancel",
+            &json!({"request_id":token(),"job_id":"progress-probe"}),
+        )
+        .await;
+    assert_eq!(response.status(), 409);
+    assert!(response.text().await.unwrap().contains("明确取消并恢复"));
     f.db.execute(insert, &[&"restart-probe", &actor, &input])
         .await
         .unwrap();

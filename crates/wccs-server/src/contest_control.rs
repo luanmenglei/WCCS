@@ -190,10 +190,10 @@ async fn plan(app: &App, session: &auth::Session, input: &Write) -> ApiResult<Va
         .map_err(|reason| ApiError::new(502, &reason))?;
     if input.action == "start"
         && input.execute_at > now()
-        && state["hold_restore_supported"] != true
+        && (state["hold_restore_supported"] != true || state["hold_receipt_supported"] != true)
     {
         return Err(ApiError::conflict(
-            "定时开赛需要支持恢复原设置的 DOMjudge 扩展，请先升级评测端",
+            "定时开赛需要支持预置回执查询和原设置恢复的 DOMjudge 扩展，请先升级评测端",
         ));
     }
     let remote = remote_snapshot(&state)?;
@@ -309,7 +309,12 @@ pub async fn list(
         .iter()
         .map(|row| json!({"remote":row.get::<_,String>(0),"seat":row.get::<_,String>(1)}))
         .collect();
-    let rows = tx.query("SELECT id,stage,payload,results,detail,execute_at,updated_at FROM contest_control_jobs WHERE $1::text IS NULL OR payload->>'contest_id'=$1 ORDER BY created_at DESC,id LIMIT 50",&[&filter.contest_id]).await?;
+    let rows = tx.query("SELECT id,stage,payload,CASE WHEN stage='running' AND results ? 'desktop' THEN
+        results || jsonb_build_object('reports',COALESCE((SELECT jsonb_agg(jsonb_build_object(
+            'device_id',w.device_id,'stage',w.stage,'seat_label',w.command#>>'{identity,seat_label}',
+            'updated_at',w.updated_at,'report',w.report) ORDER BY w.sequence)
+        FROM waiting_commands w WHERE w.request_id='cc-'||j.id),'[]'::jsonb)) ELSE results END AS results,
+        detail,execute_at,updated_at FROM contest_control_jobs j WHERE $1::text IS NULL OR payload->>'contest_id'=$1 ORDER BY created_at DESC,id LIMIT 50",&[&filter.contest_id]).await?;
     Ok(Json(
         json!({"pending":pending,"jobs":rows.iter().map(|row|json!({"id":row.get::<_,String>(0),"stage":row.get::<_,String>(1),"payload":row.get::<_,Value>(2),"results":row.get::<_,Value>(3),"detail":row.get::<_,String>(4),"execute_at":row.get::<_,i64>(5),"updated_at":row.get::<_,i64>(6)})).collect::<Vec<_>>()}),
     ))
@@ -351,20 +356,23 @@ pub async fn cancel(
         stage == "interrupted" && row.get::<_, String>("detail") == "restore_start_pending";
     let mut results: Value = row.get("results");
     let armed = results["armed"] == true;
-    if stage != "scheduled" && !(stage == "interrupted" && armed) {
+    let uncertain = results["arm_pending"] == true;
+    if stage != "scheduled"
+        && !(matches!(stage.as_str(), "interrupted" | "failed") && (armed || uncertain))
+    {
         return Err(ApiError::conflict("任务已执行或结束，请核对实际状态"));
     }
-    if armed && !input.restore_start {
+    if (armed || uncertain) && !input.restore_start {
         return Err(ApiError::conflict(
             "评测端已预置，请刷新后明确取消并恢复原开赛设置",
         ));
     }
-    if armed {
+    if armed || uncertain {
         let mut release: Write =
             serde_json::from_value(row.get("payload")).map_err(|_| ApiError::internal())?;
         release.request_id = digest(&format!("release_start:{}", release.request_id));
         release.action = "release_start".into();
-        let planned: Value = row.get("plan");
+        let mut planned: Value = row.get("plan");
         // Disable scheduled dispatch durably before contacting the remote service.
         // A lost reply is retried with the same remote idempotency key.
         if !pending {
@@ -372,6 +380,24 @@ pub async fn cancel(
         }
         tx.commit().await?;
         drop(db);
+        if uncertain && !armed {
+            let remote = app.domjudge.as_ref().ok_or_else(ApiError::internal)?;
+            // Reading the original receipt cannot create a new hold after a lost reply.
+            let receipt = remote
+                .get(&format!(
+                    "{}/receipts/{}-arm",
+                    release.endpoint(),
+                    input.job_id
+                ))
+                .await
+                .map_err(|_| ApiError::conflict("尚未取得本次预置回执，请核对评测端并重试"))?;
+            if receipt["contest_id"] != release.remote_contest_id
+                || !receipt["held_settings"].is_object()
+            {
+                return Err(ApiError::conflict("评测端缺少本次预置设置，请裁判核对"));
+            }
+            planned["remote"] = remote_snapshot(&receipt)?;
+        }
         remote_action(&app, &release, &planned, &mut results).await.map_err(|error| {
             if error.message == "remote_http_409" {
                 ApiError::conflict("已停止本地调度。评测端版本或设置已变化，请裁判核对并处理原开赛和提交设置。")
@@ -561,11 +587,11 @@ async fn execute(
         checked_desktop(&tx, app, input, planned, session, true).await?;
         let rows = tx
             .query(
-                "SELECT device_id,stage,report FROM waiting_commands WHERE request_id=$1",
+                "SELECT device_id,stage,report,updated_at,command#>>'{identity,seat_label}' FROM waiting_commands WHERE request_id=$1 ORDER BY sequence",
                 &[&format!("cc-{}", input.request_id)],
             )
             .await?;
-        results["reports"] = json!(rows.iter().map(|row|json!({"device_id":row.get::<_,String>(0),"stage":row.get::<_,String>(1),"report":row.get::<_,Option<Value>>(2)})).collect::<Vec<_>>());
+        results["reports"] = json!(rows.iter().map(|row|json!({"device_id":row.get::<_,String>(0),"stage":row.get::<_,String>(1),"report":row.get::<_,Option<Value>>(2),"updated_at":row.get::<_,i64>(3),"seat_label":row.get::<_,Option<String>>(4)})).collect::<Vec<_>>());
         if rows.iter().any(|row| {
             ["failed", "cancelled", "expired"].contains(&row.get::<_, String>(1).as_str())
         }) {
@@ -645,12 +671,22 @@ async fn arm_start(
         let tx = db.transaction().await?;
         checked_desktop(&tx, app, input, planned, session, false).await?;
     }
+    results["arm_pending"] = json!(true);
+    app.db
+        .lock()
+        .await?
+        .execute(
+            "UPDATE contest_control_jobs SET results=$2 WHERE id=$1",
+            &[&input.request_id, &*results],
+        )
+        .await?;
     let mut hold = input.clone();
     hold.request_id = format!("{}-arm", input.request_id);
     hold.action = "hold_start".into();
     remote_action(app, &hold, planned, results).await?;
     planned["remote"] = remote_snapshot(&results["remote"])?;
     results["armed"] = json!(true);
+    results["arm_pending"] = json!(false);
     Ok(())
 }
 

@@ -71,3 +71,53 @@ pub async fn report(
         json!({"accepted":true,"device_id":device,"instance_id":input.instance_id,"sequence":input.sequence}),
     ))
 }
+
+pub async fn peripherals(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(batch): Json<wccs_protocol::health::PeripheralBatch>,
+) -> ApiResult<Json<Value>> {
+    if !wccs_protocol::valid_id(&batch.instance_id)
+        || batch.events.is_empty()
+        || batch.events.len() > 32
+        || batch
+            .events
+            .iter()
+            .any(|e| !wccs_protocol::valid_id(&e.id) || e.observed_at < 0)
+    {
+        return Err(ApiError::bad("外设事件格式无效"));
+    }
+    let mut db = app.db.lock().await?;
+    let tx = db.transaction().await?;
+    crate::seating::lock(&tx).await?;
+    let device = auth::device(&tx, &headers).await?;
+    let row=tx.query_opt("SELECT device_room_scope(d.id),COALESCE(r.name||' / '||s.number::text,d.name)
+        FROM devices d JOIN control_devices c ON c.device_id=d.id
+        LEFT JOIN bound_seat_devices b ON b.device_id=d.id
+        LEFT JOIN seats s ON s.id=b.seat_id
+        LEFT JOIN rooms r ON r.id=s.room_id
+        WHERE d.id=$1 AND d.lifecycle='enabled' AND c.instance_id=$2 AND c.generation=d.enrollment_generation AND c.connected AND c.server_epoch=$3 AND c.last_seen>$4::bigint-15",
+        &[&device,&batch.instance_id,&app.server_epoch,&now()]).await?.ok_or_else(||ApiError::conflict("外设上报宿主已失效"))?;
+    let rooms: Option<Vec<String>> = row.get(0);
+    let seat: String = row.get(1);
+    for e in &batch.events {
+        let source_id = format!("{device}:{}:{}", batch.instance_id, e.id);
+        let inserted=tx.execute("INSERT INTO events(source,source_id,category,occurred_at,operation,target,device_ids,room_ids,outcome,detail)
+          VALUES('peripheral',$1,'device_report',$2,'peripheral_changed',$3,$4,$5,'warning',$6) ON CONFLICT(source,source_id) DO NOTHING",
+          &[&source_id,&now(),&seat,&vec![device.clone()],&rooms,&json!(e)]).await?;
+        if inserted == 0 {
+            let saved: Value = tx
+                .query_one(
+                    "SELECT detail FROM events WHERE source='peripheral' AND source_id=$1",
+                    &[&source_id],
+                )
+                .await?
+                .get(0);
+            if saved != json!(e) {
+                return Err(ApiError::conflict("同一外设事件编号已关联其他内容"));
+            }
+        }
+    }
+    tx.commit().await?;
+    Ok(Json(json!({"accepted":batch.events.len()})))
+}

@@ -2,7 +2,7 @@ import { seatStatusLabels } from "../fleet";
 import { useState } from "react";
 import type { Snapshot } from "../contracts";
 import type { Mutation } from "../api";
-import type { Room, Seat } from "../seating";
+import { bindingIssues, type Room, type Seat } from "../seating";
 
 export function DeviceAddressReview(props: {
   snapshot: Snapshot;
@@ -65,7 +65,7 @@ export function DeviceAddressReview(props: {
           <thead>
             <tr>
               <th>设备 / 关联</th>
-              <th>预期 IP</th>
+              <th>匹配依据</th>
               <th>服务端观察 / 连接对端</th>
               <th>客户端报告</th>
               <th>核对状态</th>
@@ -75,7 +75,8 @@ export function DeviceAddressReview(props: {
           <tbody>
             {props.snapshot.seating.devices.map((device) => {
               const matches = seatsByDevice.get(device.id) ?? [];
-              const machine = names.get(device.id) ?? device.id;
+              const machine =
+                device.machine_name ?? names.get(device.id) ?? device.id;
               const locations = matches
                 .map(({ room, seat }) => {
                   const person = participants.get(seat.id);
@@ -118,8 +119,13 @@ export function DeviceAddressReview(props: {
                       : "未分配"}
                   </td>
                   <td>
-                    {matches.map(({ seat }) => seat.expected_ip).join("、") ||
-                      "—"}
+                    {matches
+                      .map(({ room, seat }) =>
+                        room.binding
+                          ? (room.binding.network ?? "按机器名匹配")
+                          : seat.expected_ip,
+                      )
+                      .join("、") || "—"}
                   </td>
                   <td>
                     {device.observed_ip ?? "未知"}
@@ -138,6 +144,15 @@ export function DeviceAddressReview(props: {
                         : device.online
                           ? "在线"
                           : "离线"}
+                    {matches.map(
+                      ({ seat }) =>
+                        seat.binding_issue &&
+                        seat.binding_issue !== "address_review" && (
+                          <small key={seat.id}>
+                            {bindingIssues[seat.binding_issue]}
+                          </small>
+                        ),
+                    )}
                   </td>
                   <td>
                     <button

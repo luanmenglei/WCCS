@@ -73,6 +73,33 @@ async fn resumable_upload_distribution_scope_publication_and_restart() {
         expect_ok(f.admin.post("distribution/commit", &request).await).await,
         receipt
     );
+    f.db.batch_execute("INSERT INTO distribution_artifacts(id,manifest,ready,created_at)
+        SELECT 'history-'||n,jsonb_build_object('id','history-'||n,'name','manual-'||n,'size',1,'hashes',jsonb_build_array('digest')),true,0 FROM generate_series(1,101) n").await.unwrap();
+    let catalog = expect_ok(f.admin.get("distribution/catalog?search=manual-101").await).await;
+    assert_eq!(catalog["items"][0]["id"], "history-101");
+    assert_eq!(
+        expect_ok(f.admin.get("distribution/catalog?page=2").await).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    f.db.batch_execute("INSERT INTO distribution_jobs(id,request_id,actor_id,actor_version,device_id,generation,room_ids,artifact_id,directory,adapter,publish_at,bytes_per_second,stage,updated_at)
+        SELECT 'history-job-'||n,'batch-'||((n-1)/300),o.id,1,'device-'||(((n-1)%300)+1),1,ARRAY['room'],'resource','test','simulation',0,65536,'failed',n FROM generate_series(1,1200) n CROSS JOIN operators o WHERE o.role='admin'").await.unwrap();
+    let batch = expect_ok(
+        f.admin
+            .get("distribution?jobs_only=true&request_id=batch-0")
+            .await,
+    )
+    .await;
+    assert_eq!(batch["jobs"].as_array().unwrap().len(), 300);
+    assert!(
+        batch["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|j| j["request_id"] == "batch-0" && j["total_chunks"] == 2)
+    );
     let id = receipt["jobs"][0].as_str().unwrap();
     let jobs = expect_ok(
         f.admin

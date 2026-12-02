@@ -41,11 +41,7 @@ fn run_locked(path: &Path, once: bool) -> Result<()> {
     }
     let credential = crate::identity::credential(path, &identity)?;
     identity.device_token = Some(credential.clone());
-    let client = Client::builder()
-        .timeout(Duration::from_secs(12))
-        .connect_timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let client = crate::discovery::client(path, 12, 5)?;
     let boot_id = token();
     let mut delay = 5u64;
     loop {
@@ -75,7 +71,7 @@ fn cycle(client: &Client, identity: &mut Identity, boot_id: &str, path: &Path) -
         protocol_version: PROTOCOL_VERSION,
         boot_id: boot_id.into(),
         agent_version: env!("CARGO_PKG_VERSION").into(),
-        reported_ips: reported_ips(&server),
+        reported_ips: reported_ips(path, &server),
     };
     let mut response = client
         .post(format!("{server}/api/device/heartbeat"))
@@ -271,7 +267,7 @@ fn rotate(
 }
 
 // The route-selected local address is diagnostic evidence only.
-fn reported_ips(server: &str) -> Vec<String> {
+fn reported_ips(path: &Path, server: &str) -> Vec<String> {
     use std::net::{ToSocketAddrs, UdpSocket};
     let Ok(url) = reqwest::Url::parse(server) else {
         return vec![];
@@ -279,8 +275,19 @@ fn reported_ips(server: &str) -> Vec<String> {
     let Some(host) = url.host_str() else {
         return vec![];
     };
-    let Ok(addresses) = (host, url.port_or_known_default().unwrap_or(443)).to_socket_addrs() else {
-        return vec![];
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addresses: Vec<_> = if host == crate::discovery::HOST {
+        crate::discovery::address(path)
+            .ok()
+            .map(|ip| std::net::SocketAddr::from((ip, port)))
+            .into_iter()
+            .collect()
+    } else {
+        (host, port)
+            .to_socket_addrs()
+            .into_iter()
+            .flatten()
+            .collect()
     };
     for address in addresses {
         let bind = if address.is_ipv4() {
@@ -301,11 +308,7 @@ fn reported_ips(server: &str) -> Vec<String> {
 pub fn initialize_worker(path: &Path) -> Result<(Identity, Client)> {
     let mut identity: Identity = serde_json::from_slice(&fs::read(path)?)?;
     identity.device_token = Some(crate::identity::credential(path, &identity)?);
-    let client = Client::builder()
-        .timeout(Duration::from_secs(12))
-        .connect_timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let client = crate::discovery::client(path, 12, 5)?;
     Ok((identity, client))
 }
 pub fn run_worker(

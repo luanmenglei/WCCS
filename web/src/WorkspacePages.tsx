@@ -195,6 +195,7 @@ export function WorkspacePages({
       </div>
       <div className="page-view" hidden={page !== "enrollment"}>
         <Enrollment
+          csrf={session.csrf}
           snapshot={snapshot}
           disabled={managementDisabled}
           onMutate={onMutate}

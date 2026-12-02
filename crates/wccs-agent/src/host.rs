@@ -9,9 +9,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio_tungstenite::{
-    connect_async_with_config,
-    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
+use tokio_tungstenite::tungstenite::{
+    Message, client::IntoClientRequest, protocol::WebSocketConfig,
 };
 use wccs_protocol::{control::*, token};
 use wccs_session::ipc::{self, Child};
@@ -41,6 +40,9 @@ pub fn run(
     if simulate_login && !test_mode {
         return Err("simulation_requires_test_mode".into());
     }
+    if !test_mode && let Err(error) = crate::contest_desktop::recover_startup(&path) {
+        log_error(&path, "desktop_recovery_conflict", error.as_ref());
+    }
     let accounts: Option<Box<dyn crate::login::Runtime>> = if simulate_login {
         let identity: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
         Some(Box::new(crate::login::Simulator::open(
@@ -60,7 +62,32 @@ pub fn run(
     log(&path, "host_started")?;
     let runtime = tokio::runtime::Runtime::new()?;
     let instance = token();
+    let presentation: crate::presentation::Shared = Default::default();
+    let mut host = Controller {
+        desktop_work: None,
+        held_waiting: None,
+        presentation: presentation.clone(),
+        path: path.clone(),
+        executable: executable.clone(),
+        accounts,
+        test_mode,
+        instance: instance.clone(),
+        child: None,
+        command: None,
+        report: None,
+        actual: Actual::default(),
+        last_ui: Instant::now(),
+        stage_started: Instant::now(),
+        command_deadline: Instant::now(),
+    };
+    // Startup never replays waiting authority. Recovery failures remain observable.
+    let _ = host.recover_accounts();
     let http = crate::windows_agent::initialize_worker(&path).map_err(|e| e.to_string())?;
+    let discovery_worker = crate::discovery::enabled(&http.0).then(|| {
+        let path = path.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || crate::discovery::worker(path, stop))
+    });
     let worker_path = path.clone();
     let worker_stop = stop.clone();
     let worker = std::thread::spawn(move || {
@@ -77,7 +104,6 @@ pub fn run(
             diagnostic_stop,
         );
     });
-    let presentation: crate::presentation::Shared = Default::default();
     let presentation_state = presentation.clone();
     let presentation_path = path.clone();
     let presentation_instance = instance.clone();
@@ -90,6 +116,12 @@ pub fn run(
             presentation_state,
             presentation_stop,
         )
+    });
+    let peripheral_worker = (!test_mode).then(|| {
+        let path = path.clone();
+        let instance = instance.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || crate::peripherals::worker(&path, &instance, stop))
     });
     let health_path = path.clone();
     let health_instance = instance.clone();
@@ -123,26 +155,7 @@ pub fn run(
                 signal.store(true, Ordering::Relaxed);
             });
         }
-        let mut host = Controller {
-            desktop_work: None,
-            held_waiting: None,
-            presentation,
-            path,
-            executable,
-            accounts,
-            test_mode,
-            instance,
-            child: None,
-            command: None,
-            report: None,
-            actual: Actual::default(),
-            last_ui: Instant::now(),
-            stage_started: Instant::now(),
-            command_deadline: Instant::now(),
-        };
         let mut backoff = 1;
-        // Startup never replays waiting authority. Recovery failures remain observable.
-        let _ = host.recover_accounts();
         while !stop.load(Ordering::Relaxed) {
             let start = Instant::now();
             if let Err(error) = host.connection(&stop).await {
@@ -170,10 +183,16 @@ pub fn run(
         let _ = log(&host.path, "host_stopped");
     });
     stop.store(true, Ordering::Relaxed);
+    if let Some(worker) = discovery_worker {
+        worker.join().map_err(|_| "discovery_worker_panicked")?;
+    }
     worker.join().map_err(|_| "http_worker_panicked")?;
     presentation_worker
         .join()
         .map_err(|_| "presentation_worker_panicked")?;
+    if let Some(worker) = peripheral_worker {
+        worker.join().map_err(|_| "peripheral_worker_panicked")?;
+    }
     health_worker.join().map_err(|_| "health_worker_panicked")?;
     diagnostic_worker
         .join()
@@ -301,9 +320,12 @@ impl Controller {
             .max_frame_size(Some(MAX_MESSAGE))
             .write_buffer_size(0)
             .max_write_buffer_size(MAX_MESSAGE * 2);
+        let route = crate::discovery::enabled(&typed_identity)
+            .then(|| crate::discovery::address(&self.path))
+            .transpose()?;
         let (mut socket, response) = tokio::time::timeout(
             Duration::from_secs(5),
-            connect_async_with_config(request, Some(config), false),
+            crate::discovery::websocket(&self.path, request, config),
         )
         .await??;
         if response
@@ -321,6 +343,9 @@ impl Controller {
         let mut grants = ConnectionGrants::default();
         let mut last_sync = crate::service::monotonic_ms();
         while !stop.load(Ordering::Relaxed) {
+            if route.is_some() && crate::discovery::address(&self.path).ok() != route {
+                return Err("controller_address_changed".into());
+            }
             if crate::connection::server(&self.path, &typed_identity)
                 .ok()
                 .as_deref()
@@ -690,6 +715,15 @@ impl Controller {
                     return Ok(());
                 }
                 Err(error) => {
+                    if self
+                        .path
+                        .with_extension("desktop-image")
+                        .join("pending.json")
+                        .exists()
+                    {
+                        log_error(&self.path, "desktop_recovery_conflict", error.as_ref());
+                        return self.fail("contest_desktop_failed");
+                    }
                     log_error(&self.path, "contest_desktop_failed", error.as_ref());
                     return self.fail("contest_desktop_failed");
                 }

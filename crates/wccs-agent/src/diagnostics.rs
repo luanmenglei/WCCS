@@ -27,12 +27,8 @@ fn read_identity(path: &Path) -> Result<Identity> {
     Ok(identity)
 }
 
-fn client() -> Result<Client> {
-    Ok(Client::builder()
-        .timeout(Duration::from_secs(8))
-        .connect_timeout(Duration::from_secs(3))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?)
+fn client(path: &Path) -> Result<Client> {
+    Ok(crate::discovery::client(path, 8, 3)?)
 }
 
 fn status(path: &Path) -> Result<Value> {
@@ -67,6 +63,7 @@ fn status(path: &Path) -> Result<Value> {
         "pending_distribution":crate::distribution::diagnostic_summary(path,&identity),
         "latest_diagnostics":latest,"online_validation_pending":latest.is_none(),
         "presentation_cache":crate::presentation::cached_diagnostic(path).ok().flatten(),
+        "discovered_ipv4":crate::discovery::address(path).ok(),
         "credential_present":path.with_extension("credential").is_file()}),
     )
 }
@@ -286,7 +283,7 @@ fn diagnose(path: &Path, service: &str, output: &Path, test_mode: bool) -> Resul
         },
     );
     let credential = crate::identity::credential(path, &identity)?;
-    let client = client()?;
+    let client = client(path)?;
     let context = if let Some(server) = &saved.configuration.server {
         network_checks(
             path,
@@ -572,7 +569,14 @@ fn network_checks(
         },
     );
     let ws_ok = authenticated
-        && websocket_probe(server, &identity.device_id, credential, &report.request_id).is_ok();
+        && websocket_probe(
+            path,
+            server,
+            &identity.device_id,
+            credential,
+            &report.request_id,
+        )
+        .is_ok();
     check(
         report,
         previous,
@@ -591,10 +595,15 @@ fn network_checks(
     context
 }
 
-fn websocket_probe(server: &str, device: &str, credential: &str, nonce: &str) -> Result<()> {
-    use tokio_tungstenite::{
-        connect_async_with_config,
-        tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
+fn websocket_probe(
+    path: &Path,
+    server: &str,
+    device: &str,
+    credential: &str,
+    nonce: &str,
+) -> Result<()> {
+    use tokio_tungstenite::tungstenite::{
+        Message, client::IntoClientRequest, protocol::WebSocketConfig,
     };
     let mut url = crate::connection::validate_server(server)?;
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
@@ -613,7 +622,9 @@ fn websocket_probe(server: &str, device: &str, credential: &str, nonce: &str) ->
             let config = WebSocketConfig::default()
                 .max_message_size(Some(4096))
                 .max_frame_size(Some(4096));
-            let (mut socket, _) = connect_async_with_config(request, Some(config), false).await?;
+            let (mut socket, _) = crate::discovery::websocket(path, request, config)
+                .await
+                .map_err(|e| e.to_string())?;
             let Some(Ok(Message::Text(text))) = socket.next().await else {
                 return Err("websocket_receipt_missing".into());
             };

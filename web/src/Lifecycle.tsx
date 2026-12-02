@@ -1,3 +1,4 @@
+import { NetworkDiscovery } from "./rooms/NetworkDiscovery";
 import { useAccess } from "./access";
 import { useEffect, useState } from "react";
 import { z } from "zod";
@@ -376,16 +377,22 @@ export function DeviceHistory({ device }: { device: Device }) {
 }
 
 export function Enrollment({
+  csrf,
   snapshot,
   disabled,
   onMutate,
 }: {
+  csrf: string;
   snapshot: Snapshot;
   disabled: boolean;
   onMutate: Mutation;
 }) {
   const [detailId, setDetailId] = useState<string | null>(null);
   const [filter, setFilter] = useState("pending");
+  const [discoveryRoom, setDiscoveryRoom] = useState("");
+  const room = snapshot.seating.rooms.find((item) => item.id === discoveryRoom);
+  const addressCount =
+    room?.seats.filter((seat) => seat.expected_ip).length ?? 0;
   const registration = snapshot.registration_window;
   const detail = snapshot.devices.find((device) => device.id === detailId);
   const pending = snapshot.devices.filter(
@@ -422,6 +429,37 @@ export function Enrollment({
       <p>
         开启后，首次使用有效逐机材料的申请自动批准。已有待审核申请及重新授权申请需要人工处理。服务重启保留窗口截止时间。
       </p>
+      <fieldset disabled={disabled}>
+        <legend>发现机房客户端</legend>
+        <NetworkDiscovery csrf={csrf} disabled={disabled} />
+        <label>
+          机房
+          <select
+            value={discoveryRoom}
+            onChange={(e) => setDiscoveryRoom(e.target.value)}
+          >
+            <option value="">选择机房</option>
+            {snapshot.seating.rooms.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          disabled={!room || !addressCount}
+          onClick={() => {
+            if (room)
+              void onMutate(
+                "site-discovery",
+                { room_id: room.id, version: room.version },
+                "发现通知已发送。请核对在线设备和待审核申请。",
+              ).catch(() => {});
+          }}
+        >
+          向 {addressCount} 个座位地址发送发现通知
+        </button>
+      </fieldset>
       {snapshot.image_applications && (
         <ImageApplications
           applications={snapshot.image_applications}

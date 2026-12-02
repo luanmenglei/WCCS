@@ -37,6 +37,7 @@ fn management_routes() -> Router<App> {
     Router::new()
         .route("/api/health", get(health_status))
         .route("/api/ready", get(deployment::ready))
+        .route("/api/site-discovery", post(deployment::announce))
         .route("/api/waiting/preview", post(waiting::preview))
         .route("/api/waiting/commit", post(waiting::commit))
         .route("/api/waiting", get(waiting::list))
@@ -62,6 +63,7 @@ fn management_routes() -> Router<App> {
         .route("/api/domjudge/choices", get(contest_binding::choices))
         .route("/api/domjudge/preview", post(domjudge::preview))
         .route("/api/domjudge/commit", post(domjudge::commit))
+        .route("/api/distribution/catalog", get(distribution::catalog))
         .route("/api/distribution", get(distribution::list))
         .route("/api/distribution/artifacts", post(distribution::create))
         .route(
@@ -111,6 +113,7 @@ fn device_routes(app: &App) -> Router<App> {
             "/api/device/presentation/report",
             post(presentation::report),
         )
+        .route("/api/device/peripherals", post(health::peripherals))
         .route("/api/device/health", post(health::report))
         .route("/api/device/diagnostics", post(diagnostics::receive))
         .route("/api/device/distribution/poll", post(distribution::poll))

@@ -63,6 +63,11 @@ pub fn validate_server(server: &str) -> Result<reqwest::Url> {
     {
         return Err("服务地址需要纯 origin".into());
     }
+    if url.host_str() == Some(crate::discovery::HOST)
+        && url.origin().ascii_serialization() != crate::discovery::ORIGIN
+    {
+        return Err("发现入口需要固定赛场 HTTPS 服务名与标准端口".into());
+    }
     let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
     if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
         return Err("服务地址需要 HTTPS，本地回环支持 HTTP 验证".into());
@@ -102,6 +107,11 @@ pub fn load(path: &Path, identity: &Identity) -> Result<Saved> {
                 return Err("本机配置属于其他设备身份，请重新导入".into());
             }
             saved.configuration = validate(saved.configuration)?;
+            if let Some(origin) = &saved.configuration.server
+                && (origin == crate::discovery::ORIGIN) != crate::discovery::enabled(identity)
+            {
+                return Err("赛场发现配置与原安装身份不符".into());
+            }
             if saved.configuration.server.is_some() && saved.offline_binding.is_some() {
                 return Err("连接配置同时声明了在线和离线入口".into());
             }
@@ -144,6 +154,11 @@ pub fn save(path: &Path, base_revision: u64, config: Configuration) -> Result<Sa
         .share_mode(0)
         .open(path.with_extension("configuration.lock"))?;
     let identity: Identity = serde_json::from_slice(&fs::read(path)?)?;
+    if config.server.as_deref() == Some(crate::discovery::ORIGIN)
+        && !crate::discovery::enabled(&identity)
+    {
+        return Err("发现模式需要单独安装赛场信任材料".into());
+    }
     let current = load(path, &identity)?;
     // Exact retries have no additional revision or side effects.
     if current.configuration == config {

@@ -1,28 +1,19 @@
+import { ArtifactPicker } from "./ArtifactPicker";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import { api, type Mutation } from "./api";
 import { useAccess } from "./access";
 import type { Snapshot } from "./contracts";
 
-const manifestSchema = z.object({
-  id: z.string(),
-  name: z.string(),
-  size: z.number(),
-  hashes: z.array(z.string()),
-});
 const stateSchema = z.object({
-  artifacts: z.array(
-    z.object({
-      manifest: manifestSchema,
-      ready: z.boolean(),
-      uploaded_chunks: z.number(),
-    }),
-  ),
   jobs: z.array(
     z.object({
       id: z.string(),
       device_id: z.string(),
       device_name: z.string(),
+      filename: z.string(),
+      total_chunks: z.number(),
+      request_id: z.string(),
       artifact_id: z.string(),
       stage: z.string(),
       verified_chunks: z.number(),
@@ -103,27 +94,39 @@ export function Distribution({
   const [busy, setBusy] = useState(false);
   const [uploadStatus, setUploadStatus] = useState("");
   const [error, setError] = useState("");
+  const [batch, setBatch] = useState(
+    () =>
+      new URLSearchParams(location.hash.split("?")[1]).get("request_id") ?? "",
+  );
+  const [batchInput, setBatchInput] = useState(batch);
+  const [catalogVersion, setCatalogVersion] = useState(0);
   const active = useRef(true);
   const uploadCancelled = useRef(false);
   useEffect(() => {
-    active.current = true;
+    let current = true;
     let pending = false;
     async function refresh() {
       if (pending) return;
       pending = true;
       try {
         const [value, profile] = await Promise.all([
-          api("distribution"),
+          api(
+            "distribution?" +
+              new URLSearchParams({
+                jobs_only: "true",
+                ...(batch ? { request_id: batch } : {}),
+              }),
+          ),
           api("preparation"),
         ]);
-        if (active.current) {
+        if (current) {
           setState(stateSchema.parse(value));
           setProfileVersion(
             z.object({ version: z.number() }).parse(profile).version,
           );
         }
       } catch (error) {
-        if (active.current)
+        if (current)
           setError(error instanceof Error ? error.message : "读取失败");
       } finally {
         pending = false;
@@ -132,9 +135,15 @@ export function Distribution({
     void refresh();
     const timer = setInterval(() => void refresh(), 3000);
     return () => {
+      current = false;
+      clearInterval(timer);
+    };
+  }, [batch]);
+  useEffect(() => {
+    active.current = true;
+    return () => {
       active.current = false;
       uploadCancelled.current = true;
-      clearInterval(timer);
     };
   }, []);
   async function upload(file: File) {
@@ -181,7 +190,7 @@ export function Distribution({
       setArtifactId(id);
       setPreview(null);
       setUploadStatus("文件上传和摘要校验完成，可以选择设备分发。");
-      setState(stateSchema.parse(await api("distribution")));
+      setCatalogVersion((v) => v + 1);
     } catch (error) {
       if (active.current)
         setError(
@@ -245,29 +254,14 @@ export function Distribution({
         </p>
       )}
       <fieldset disabled={disabled || busy || !access.operate}>
-        <label>
-          文件版本
-          <select
-            value={artifactId}
-            onChange={(event) => {
-              setArtifactId(event.target.value);
-              setPreview(null);
-            }}
-          >
-            <option value="">请选择文件</option>
-            {state?.artifacts.map((item) => (
-              <option
-                key={item.manifest.id}
-                value={item.manifest.id}
-                disabled={!item.ready}
-              >
-                {item.manifest.name} · {(item.manifest.size / 1024).toFixed(1)}{" "}
-                KiB · {item.manifest.id.slice(0, 8)}
-                {!item.ready ? " · 尚未传完" : ""}
-              </option>
-            ))}
-          </select>
-        </label>
+        <ArtifactPicker
+          refresh={catalogVersion}
+          selected={artifactId ? [artifactId] : []}
+          onSelect={(ids) => {
+            setArtifactId(ids[0] ?? "");
+            setPreview(null);
+          }}
+        />
         <label>
           发布时间（留空表示校验后立即发布）
           <input
@@ -431,6 +425,39 @@ export function Distribution({
         )}
       </fieldset>
       <h3>逐机进度</h3>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (batch !== batchInput.trim()) setState(null);
+          setBatch(batchInput.trim());
+        }}
+      >
+        <label>
+          批次请求编号
+          <input
+            value={batchInput}
+            onChange={(e) => setBatchInput(e.target.value)}
+            placeholder="留空显示最近 1000 条"
+          />
+        </label>
+        <button>查询批次</button>
+        <a href="#/events?operation=file_distribution">查找历史分发记录</a>
+      </form>
+      {batch && (
+        <button
+          disabled={
+            !access.operate || !state?.jobs.some((j) => j.stage === "failed")
+          }
+          onClick={() => {
+            const failed = state!.jobs.filter((j) => j.stage === "failed");
+            setArtifactId(failed[0].artifact_id);
+            setSelected(failed.map((j) => j.device_id));
+            setPreview(null);
+          }}
+        >
+          选择本批失败设备补发
+        </button>
+      )}
       <table>
         <thead>
           <tr>
@@ -443,21 +470,18 @@ export function Distribution({
         </thead>
         <tbody>
           {state?.jobs.map((job) => {
-            const artifact = state.artifacts.find(
-              (item) => item.manifest.id === job.artifact_id,
-            );
             return (
               <tr key={job.id}>
                 <td>
                   {job.device_name}
                   <br />
-                  {artifact?.manifest.name ?? job.artifact_id}
+                  {job.filename}
+                  <small>批次 {job.request_id}</small>
                   {job.adapter === "simulation" ? " · 模拟" : ""}
                 </td>
                 <td>{labels[job.stage] ?? job.stage}</td>
                 <td>
-                  {job.verified_chunks} /{" "}
-                  {artifact?.manifest.hashes.length ?? "?"}
+                  {job.verified_chunks} / {job.total_chunks}
                 </td>
                 <td>{labels[job.detail] ?? job.detail}</td>
                 <td>

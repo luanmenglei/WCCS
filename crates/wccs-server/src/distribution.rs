@@ -15,16 +15,64 @@ use wccs_protocol::{
     now, token, valid_id,
 };
 
-pub async fn list(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+#[derive(Default, Deserialize)]
+pub struct History {
+    request_id: Option<String>,
+    #[serde(default)]
+    jobs_only: bool,
+}
+
+#[derive(Default, Deserialize)]
+pub struct Search {
+    #[serde(default)]
+    search: String,
+    #[serde(default)]
+    page: u32,
+}
+
+pub async fn catalog(
+    State(app): State<App>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<Search>,
+) -> ApiResult<Json<Value>> {
+    if query.search.len() > 256 {
+        return Err(ApiError::bad("搜索词过长"));
+    }
+    let session = auth::admin(&app, &headers, false).await?;
+    let mut db = app.preview_db.lock().await?;
+    let tx = db.transaction().await?;
+    auth::authorize_snapshot(&tx, &session, auth::Permission::Read).await?;
+    let rows = tx
+        .query(
+            "SELECT id,manifest->>'name' FROM distribution_artifacts
+        WHERE ready AND (strpos(lower(manifest->>'name'),lower($1))>0 OR strpos(id,$1)>0)
+        ORDER BY created_at DESC,id LIMIT 51 OFFSET $2",
+            &[&query.search, &(i64::from(query.page) * 50)],
+        )
+        .await?;
+    Ok(Json(
+        json!({"more":rows.len()>50,"items":rows.iter().take(50).map(|r|json!({"id":r.get::<_,String>(0),"name":r.get::<_,String>(1)})).collect::<Vec<_>>()}),
+    ))
+}
+
+pub async fn list(
+    State(app): State<App>,
+    headers: HeaderMap,
+    axum::extract::Query(filter): axum::extract::Query<History>,
+) -> ApiResult<Json<Value>> {
     let session = auth::admin(&app, &headers, false).await?;
     let mut db = app.preview_db.lock().await?;
     let tx = db.transaction().await?;
     let actor = auth::authorize_snapshot(&tx, &session, auth::Permission::Read).await?;
-    let artifacts = tx.query("SELECT manifest,ready,(SELECT count(*) FROM distribution_chunks c WHERE c.artifact_id=a.id) AS uploaded FROM distribution_artifacts a ORDER BY created_at DESC LIMIT 100", &[]).await?;
-    let jobs = tx.query("SELECT j.*,d.name FROM distribution_jobs j JOIN devices d ON d.id=j.device_id WHERE $1 OR (cardinality(j.room_ids)>0 AND j.room_ids<@$2) ORDER BY j.updated_at DESC,j.id LIMIT 1000", &[&actor.all_rooms,&actor.room_ids]).await?;
+    let artifacts = if filter.jobs_only {
+        Vec::new()
+    } else {
+        tx.query("SELECT manifest,ready,(SELECT count(*) FROM distribution_chunks c WHERE c.artifact_id=a.id) AS uploaded FROM distribution_artifacts a ORDER BY created_at DESC LIMIT 100", &[]).await?
+    };
+    let jobs = tx.query("SELECT j.*,d.name,a.manifest->>'name' AS filename,jsonb_array_length(a.manifest->'hashes') AS total FROM distribution_jobs j JOIN distribution_artifacts a ON a.id=j.artifact_id JOIN devices d ON d.id=j.device_id WHERE ($1 OR (cardinality(j.room_ids)>0 AND j.room_ids<@$2)) AND ($3::text IS NULL OR j.request_id=$3) ORDER BY j.updated_at DESC,j.id LIMIT 1000", &[&actor.all_rooms,&actor.room_ids,&filter.request_id]).await?;
     Ok(Json(
         json!({"artifacts":artifacts.iter().map(|row|json!({"manifest":row.get::<_,Value>(0),"ready":row.get::<_,bool>(1),"uploaded_chunks":row.get::<_,i64>(2)})).collect::<Vec<_>>(),
-        "jobs":jobs.iter().map(|row|json!({"id":row.get::<_,String>("id"),"device_id":row.get::<_,String>("device_id"),"device_name":row.get::<_,String>("name"),"artifact_id":row.get::<_,String>("artifact_id"),"stage":if row.get::<_,bool>("publication_claimed") && row.get::<_,String>("stage")=="ready" {"publishing".to_string()} else {row.get::<_,String>("stage")},"verified_chunks":row.get::<_,i32>("verified_chunks"),"detail":row.get::<_,String>("detail"),"directory":row.get::<_,String>("directory"),"adapter":row.get::<_,String>("adapter"),"publish_at":row.get::<_,i64>("publish_at"),"updated_at":row.get::<_,i64>("updated_at")})).collect::<Vec<_>>() }),
+        "jobs":jobs.iter().map(|row|json!({"id":row.get::<_,String>("id"),"device_id":row.get::<_,String>("device_id"),"device_name":row.get::<_,String>("name"),"request_id":row.get::<_,String>("request_id"),"filename":row.get::<_,String>("filename"),"total_chunks":row.get::<_,i32>("total"),"artifact_id":row.get::<_,String>("artifact_id"),"stage":if row.get::<_,bool>("publication_claimed") && row.get::<_,String>("stage")=="ready" {"publishing".to_string()} else {row.get::<_,String>("stage")},"verified_chunks":row.get::<_,i32>("verified_chunks"),"detail":row.get::<_,String>("detail"),"directory":row.get::<_,String>("directory"),"adapter":row.get::<_,String>("adapter"),"publish_at":row.get::<_,i64>("publish_at"),"updated_at":row.get::<_,i64>("updated_at")})).collect::<Vec<_>>() }),
     ))
 }
 

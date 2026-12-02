@@ -7,10 +7,16 @@ export const seatSchema = z.object({
   column: z.number().int(),
   number: z.number().int(),
   expected_ip: z.string().nullable(),
+  bound_ip: z.string().nullable().optional(),
+  binding_issue: z.string().nullable().optional(),
   status: z.enum(["online", "offline", "unbound", "conflict"]),
   devices: z.array(z.string()),
 });
 export const roomSchema = z.object({
+  binding: z
+    .object({ prefix: z.string(), network: z.string().nullable() })
+    .nullable()
+    .optional(),
   id: z.string(),
   name: z.string(),
   rows: z.number().int(),
@@ -26,6 +32,7 @@ export const seatingSchema = z.object({
   devices: z.array(
     z.object({
       id: z.string(),
+      machine_name: z.string().nullable().optional(),
       peer_ip: z.string().nullable(),
       observed_ip: z.string().nullable(),
       address_source: z.string().nullable(),
@@ -52,6 +59,7 @@ export const roomPreviewSchema = z.object({
       incoming_devices: z.array(
         z.object({
           id: z.string(),
+          binding_issue: z.string().nullable().optional(),
           needs_review: z.boolean(),
           online: z.boolean(),
         }),
@@ -150,6 +158,33 @@ export function ipv4(value: string): number {
     throw new Error(`IPv4 格式错误 ${value}`);
   return parts.reduce((value, part) => value * 256 + Number(part), 0);
 }
+
+export function discoveryNetwork(value: string) {
+  const match = /^([^/]+)\/(\d{1,2})$/.exec(value);
+  if (!match) throw new Error("请输入 IPv4 网段，例如 10.20.0.0/16");
+  const address = ipv4(match[1]);
+  const bits = Number(match[2]);
+  if (bits < 16 || bits > 32) throw new Error("单次发现支持 /16 至 /32");
+  const size = 2 ** (32 - bits);
+  const first = Math.floor(address / size) * size;
+  if (first < 2 ** 24 || first + size > 224 * 2 ** 24)
+    throw new Error("请填写单播网段的网络地址和前缀长度");
+  const network =
+    [24, 16, 8, 0]
+      .map((shift) => Math.floor(first / 2 ** shift) % 256)
+      .join(".") +
+    "/" +
+    bits;
+  return { network, count: bits < 31 ? size - 2 : size };
+}
+
+export const bindingIssues: Record<string, string> = {
+  duplicate_seat: "多台设备对应同一座号",
+  duplicate_ip: "多台设备使用同一来源 IP",
+  no_heartbeat: "等待已审核设备的首次心跳",
+  outside_range: "来源 IP 超出机房专属网段",
+  address_review: "设备地址待核对",
+};
 
 export function fillIps(
   seats: DraftSeat[],

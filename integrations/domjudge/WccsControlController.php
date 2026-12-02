@@ -77,7 +77,7 @@ class WccsControlController extends AbstractController
             : (float)$contest->getEndtime() - $now;
         $phase = $paused ? 'paused' : (!$contest->getStarttimeEnabled() || $now < $contest->getStarttime(false)
             ? 'scheduled' : ($remaining <= 0 ? 'ended' : 'running'));
-        return ['extension_version' => 1, 'hold_restore_supported' => true, 'contest_id' => $contest->getExternalid(),
+        return ['extension_version' => 1, 'hold_restore_supported' => true, 'hold_receipt_supported' => true, 'contest_id' => $contest->getExternalid(),
             'revision' => (int)($row['revision'] ?? 0), 'phase' => $phase,
             'paused' => $paused, 'server_time' => $now,
             'start_enabled' => $contest->getStarttimeEnabled(),
@@ -98,6 +98,19 @@ class WccsControlController extends AbstractController
             throw $this->createAccessDeniedException();
         }
         return new JsonResponse($this->view($contest, $this->record($contest)), headers: ['Cache-Control' => 'no-store']);
+    }
+
+    #[Rest\Get('/receipts/{requestId}', name: 'wccs_control_receipt')]
+    #[IsGranted('ROLE_API_WRITER')]
+    public function receipt(string $contestId, string $requestId): JsonResponse
+    {
+        $raw = $this->em->getConnection()->fetchOne(
+            'SELECT response FROM wccs_control_requests WHERE request_id=?', [$requestId]);
+        $receipt = $raw === false ? null : json_decode($raw, true, flags: JSON_THROW_ON_ERROR);
+        if ($receipt === null || (string)$receipt['contest_id'] !== $contestId) {
+            throw $this->createNotFoundException('control_receipt_missing');
+        }
+        return new JsonResponse($receipt, headers: ['Cache-Control' => 'no-store']);
     }
 
     private function timeString(float $time): string

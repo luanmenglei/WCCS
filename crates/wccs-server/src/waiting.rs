@@ -525,9 +525,7 @@ impl WaitingQueries {
                       AND d.enrollment_generation=$5 AND d.lifecycle_version=$6
                       AND NOT d.needs_review AND NOT d.excluded
                       AND EXISTS (
-                        SELECT 1 FROM seats s WHERE s.id=$7 AND s.expected_ip=d.observed_ip
-                          AND (SELECT count(*) FROM devices x WHERE x.observed_ip=s.expected_ip
-                               AND x.credential_hash IS NOT NULL AND NOT x.excluded)=1
+                        SELECT 1 FROM bound_seat_devices s WHERE s.seat_id=$7 AND s.device_id=d.id
                       )
                       AND device_room_scope(d.id)=ARRAY[$3]
                 )",

@@ -34,6 +34,7 @@ if ($Action -eq 'Seal') {
         $imageRoot.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) -or $imageRoot -eq $root) {
         throw 'image_and_installation_must_be_separate'
     }
+    Assert-ImageDesktopRecovered $root
     Set-ClientProtection $imageRoot -Private
     $cleanup = @{
         schema_version=1; machine_name=$machineName; machine_guid=$machineGuid

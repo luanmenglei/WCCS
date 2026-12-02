@@ -75,12 +75,7 @@ fn oj(client: &reqwest::blocking::Client, data: &Data) -> Connection {
     }
 }
 pub fn worker(path: &Path, instance: &str, test_mode: bool, shared: Shared, stop: Arc<AtomicBool>) {
-    let Ok(client) = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .connect_timeout(Duration::from_secs(2))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
+    let Ok(client) = crate::discovery::client(path, 3, 2) else {
         return;
     };
     while !stop.load(Ordering::Relaxed) {

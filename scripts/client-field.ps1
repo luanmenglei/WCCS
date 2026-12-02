@@ -188,20 +188,32 @@ function Export-ClientEvidence {
                 $evidence.teaching_enabled = [bool]($teaching -and -not ([int]$teaching.UserFlags.Value -band 2))
             } catch { $evidence.teaching_enabled = 'unknown' }
         }
-        $evidence.ca_present = Test-Path -LiteralPath ('Cert:/LocalMachine/Root/' + $receipt.ca_thumbprint)
+        $discovery = $receipt.server -eq 'https://wccs-site.invalid'
+        $caPath = if ($discovery) { Join-Path $root 'data/device.site-ca.der' } else { 'Cert:/LocalMachine/Root/' + $receipt.ca_thumbprint }
+        $evidence.ca_present = Test-Path -LiteralPath $caPath
         if ($evidence.ca_present) {
-            $certificate = Get-Item -LiteralPath ('Cert:/LocalMachine/Root/' + $receipt.ca_thumbprint)
+            $certificate = if ($discovery) { [Security.Cryptography.X509Certificates.X509Certificate2]::new($caPath) } else { Get-Item -LiteralPath $caPath }
             $evidence.ca_not_after = $certificate.NotAfter.ToUniversalTime().ToString('o')
             $evidence.ca_time_valid = (Get-Date) -ge $certificate.NotBefore -and (Get-Date) -lt $certificate.NotAfter
         }
         $tcp = [Net.Sockets.TcpClient]::new()
         $tls = $null
         try {
-            $origin = [uri]$targetInfo.server
+            $origin = [uri]$receipt.server
             if ($origin.Scheme -ne 'https' -or $origin.UserInfo -or $origin.Query -or $origin.Fragment) { throw 'invalid_origin' }
-            if (-not $tcp.ConnectAsync($origin.DnsSafeHost, $origin.Port).Wait(3000)) { throw 'connect_timeout' }
+            $address = if ($discovery) { [ipaddress]::Parse([IO.File]::ReadAllText((Join-Path $root 'data/device.discovery.ip'))).ToString() } else { $origin.DnsSafeHost }
+            if (-not $tcp.ConnectAsync($address, $origin.Port).Wait(3000)) { throw 'connect_timeout' }
             $tls = [Net.Security.SslStream]::new($tcp.GetStream(), $false)
-            if (-not $tls.AuthenticateAsClientAsync($origin.DnsSafeHost).Wait(5000)) { throw 'tls_timeout' }
+            $options = [Net.Security.SslClientAuthenticationOptions]::new()
+            $options.TargetHost = $origin.DnsSafeHost
+            if ($discovery) {
+                $options.CertificateChainPolicy = [Security.Cryptography.X509Certificates.X509ChainPolicy]::new()
+                $options.CertificateChainPolicy.TrustMode = 'CustomRootTrust'
+                $options.CertificateChainPolicy.RevocationMode = 'NoCheck'
+                $options.CertificateChainPolicy.CustomTrustStore.Add($certificate) | Out-Null
+                $options.CertificateChainPolicy.ApplicationPolicy.Add([Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.1')) | Out-Null
+            }
+            if (-not $tls.AuthenticateAsClientAsync($options).Wait(5000)) { throw 'tls_timeout' }
             $leaf = [Security.Cryptography.X509Certificates.X509Certificate2]::new($tls.RemoteCertificate)
             $evidence.https_certificate = @{verified=$true; thumbprint=$leaf.Thumbprint; not_after=$leaf.NotAfter.ToUniversalTime().ToString('o')}
             $leaf.Dispose()
@@ -288,7 +300,9 @@ try {
             ($seed.image_enrollment -isnot [bool] -or -not $seed.image_enrollment -or -not $seed.device_id.StartsWith('image-'))) {
             throw 'image_registration_material_invalid'
         }
+        if ([string]::IsNullOrWhiteSpace($targetInfo.server)) { $targetInfo.server = 'https://wccs-site.invalid' }
         $targetInfo.server = Get-ClientOrigin $targetInfo.server
+        $discovery = $targetInfo.server -eq 'https://wccs-site.invalid'
         if ($seed.server -and (Get-ClientOrigin $seed.server) -ne $targetInfo.server) { throw 'https_origin_mismatch' }
         if ($targetInfo.ca_sha256 -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $CaCertificate).Hash -ne $targetInfo.ca_sha256) { throw 'ca_hash_mismatch' }
         $ca = [Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path -LiteralPath $CaCertificate).Path)
@@ -315,7 +329,7 @@ try {
                 device_id=$seed.device_id; ca_thumbprint=$ca.Thumbprint; server=$targetInfo.server; complete=$false; ca_added=$false}
             Write-ClientJson (Join-Path $root 'field-installation.json') $receipt
             $command = '"' + (Join-Path $root 'bin/wccs-agent.exe') + '" --service ' + $targetInfo.service_name + ' --identity "' + (Join-Path $root 'data/device.json') + '" --session-exe "' + (Join-Path $root 'bin/wccs-session.exe') + '" --managed'
-            Write-ClientJson (Join-Path $root 'installation.json') @{name=$targetInfo.service_name; command=$command; identity_source=[IO.Path]::GetFullPath($Identity)}
+            Write-ClientJson (Join-Path $root 'installation.json') @{name=$targetInfo.service_name; command=$command; identity_source=$(if ($discovery) { Join-Path $root 'data/install-site-seed.json' } else { [IO.Path]::GetFullPath($Identity) })}
         }
         if ($receipt.complete) {
             $installed = Read-ClientJson (Join-Path $root 'installed-package.json')
@@ -328,6 +342,13 @@ try {
         if ($existingService -and $existingService.State -ne 'Stopped') { throw 'incomplete_installation_stop_service_before_retry' }
         $step = 'copy_and_service'
         $null = Save-SupportPackage
+        if ($discovery) {
+            # Bind the credential to the site name before SCM can launch the new service.
+            $seed.server = $targetInfo.server
+            $Identity = Join-Path $root 'data/install-site-seed.json'
+            Write-ClientJson $Identity $seed
+            [IO.File]::WriteAllBytes((Join-Path $root 'data/device.site-ca.der'), $ca.RawData)
+        }
         & (Join-Path $PSScriptRoot 'waiting-service.ps1') -Action Install -Name $targetInfo.service_name -ExpectedMachineName $targetInfo.machine_name -ExpectedMachineGuid $targetInfo.machine_guid -InstallDirectory $root -Identity $Identity -BinaryDirectory (Join-Path $package 'bin') | Out-Null
         foreach ($name in @('wccs-inventory.exe','wccs-login-provider.dll')) {
             Copy-Item -LiteralPath (Join-Path $package ('bin/' + $name)) -Destination (Join-Path $root ('bin/' + $name)) -Force
@@ -335,7 +356,20 @@ try {
         Write-ClientJson (Join-Path $root 'installed-package.json') $manifest
         Test-ClientBinaries (Join-Path $root 'bin') $manifest
         $step = 'machine_ca'
-        if (-not (Test-Path -LiteralPath ('Cert:/LocalMachine/Root/' + $ca.Thumbprint))) {
+        if ($discovery) {
+            # Service-scoped firewall rules require a service SID in the next SCM token.
+            & "$env:SystemRoot/System32/sc.exe" sidtype $targetInfo.service_name unrestricted | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'discovery_service_sid_configuration_failed' }
+            $ruleName = $targetInfo.service_name + '-SiteDiscovery'
+            $program = Join-Path $root 'bin/wccs-agent.exe'
+            $existingRule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
+            if ($existingRule -and -not $receipt.Contains('site_firewall')) { throw 'discovery_firewall_name_conflict' }
+            if (-not $existingRule) {
+                $receipt.site_firewall = $true
+                Write-ClientJson (Join-Path $root 'field-installation.json') $receipt
+                New-NetFirewallRule -Name $ruleName -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol UDP -LocalPort 48731 -Program $program -Service $targetInfo.service_name -Profile Any | Out-Null
+            }
+        } elseif (-not (Test-Path -LiteralPath ('Cert:/LocalMachine/Root/' + $ca.Thumbprint))) {
             $receipt.ca_added = $true
             Write-ClientJson (Join-Path $root 'field-installation.json') $receipt
             Import-Certificate -FilePath (Resolve-Path -LiteralPath $CaCertificate).Path -CertStoreLocation Cert:/LocalMachine/Root | Out-Null
@@ -396,6 +430,10 @@ try {
             Invoke-SystemOperation 'Recover'
             if (Test-Path -LiteralPath (Join-Path $root 'data/login-provider-installation.json')) { Invoke-SystemOperation 'RemoveProvider' }
             & (Join-Path $PSScriptRoot 'waiting-service.ps1') -Action Uninstall -Name $targetInfo.service_name -ExpectedMachineName $targetInfo.machine_name -ExpectedMachineGuid $targetInfo.machine_guid -InstallDirectory $root | Out-Null
+            if ($receipt.Contains('site_firewall') -and $receipt.site_firewall) {
+                Get-NetFirewallRule -Name ($receipt.service_name + '-SiteDiscovery') -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+                $receipt.Remove('site_firewall')
+            }
             if ($RemoveCa -and $receipt.ca_added) {
                 $certificatePath = 'Cert:/LocalMachine/Root/' + $receipt.ca_thumbprint
                 if (Test-Path -LiteralPath $certificatePath) { Remove-Item -LiteralPath $certificatePath }

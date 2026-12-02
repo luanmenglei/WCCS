@@ -63,12 +63,7 @@ pub fn sample(
     })
 }
 pub fn worker(path: &Path, instance: &str, stop: Arc<AtomicBool>) {
-    let Ok(client) = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .connect_timeout(Duration::from_secs(2))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
+    let Ok(client) = crate::discovery::client(path, 5, 2) else {
         return;
     };
     let mut collector = HealthCollector::default();

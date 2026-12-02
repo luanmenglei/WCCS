@@ -96,6 +96,7 @@ test("注册审核入口读取真实窗口状态并保留空列表筛选", () =>
   });
   const html = renderToStaticMarkup(
     createElement(Enrollment, {
+      csrf: "test",
       snapshot,
       disabled: false,
       onMutate: async () => {},
@@ -171,6 +172,7 @@ test("镜像审核显示初始化阶段并保留旧式 image 前缀设备", () =
   });
   const html = renderToStaticMarkup(
     createElement(Enrollment, {
+      csrf: "test",
       snapshot,
       disabled: false,
       onMutate: async () => {},

@@ -32,6 +32,11 @@ AGENTS.override.md
 *.p12
 *.key
 *.pem
+*.crt
+*.cer
+*.der
+*.csr
+*.pub
 *.db
 *.db-shm
 *.db-wal

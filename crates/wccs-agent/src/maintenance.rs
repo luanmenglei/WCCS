@@ -39,10 +39,7 @@ pub fn simulate_recovery_once(path: &Path, instance: &str) -> Result<()> {
     if !wccs_protocol::valid_id(instance) {
         return Err("simulation_instance_invalid".into());
     }
-    let client = Client::builder()
-        .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let client = crate::discovery::client(path, 8, 8)?;
     recover(&path.with_extension("maintenance"), path)?;
     recover(&path.with_extension("maintenance-v2"), path)?;
     cycle(
@@ -71,12 +68,7 @@ pub fn worker(
         eprintln!("maintenance_recovery_failed");
         return;
     }
-    let Ok(client) = Client::builder()
-        .timeout(Duration::from_secs(3))
-        .connect_timeout(Duration::from_secs(2))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
+    let Ok(client) = crate::discovery::client(path, 3, 2) else {
         return;
     };
     while !stop.load(Ordering::Relaxed) {

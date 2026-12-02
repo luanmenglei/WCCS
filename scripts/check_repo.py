@@ -18,7 +18,7 @@ TEXT_SUFFIXES = {
     '.bat', '.cmd', '.sql', '.config', '.lock', '.rs', '.cpp', '.h', '.def',
 }
 TEXT_NAMES = {'.editorconfig', '.gitattributes', '.gitignore', 'pre-commit'}
-PRIVATE_SUFFIXES = {'.key', '.pem', '.pfx', '.p12'}
+PRIVATE_SUFFIXES = {'.key', '.pem', '.pfx', '.p12', '.crt', '.cer', '.der', '.csr', '.pub'}
 MAX_FILE_BYTES = 10 * 1024 * 1024
 MARKDOWN_LINK = re.compile(r'!?\[[^\]\n]*\]\(<?([^\s)>]+)>?(?:\s+"[^"]*")?\)')
 
@@ -80,7 +80,10 @@ def check_files(files: dict[str, bytes]) -> list[str]:
         suffix = path.suffix.lower()
         basename = path.name.lower()
         is_environment = basename == '.env' or basename.startswith('.env.')
-        if suffix in PRIVATE_SUFFIXES or (
+        has_key_material = re.search(
+            rb"-----BEGIN (?:CERTIFICATE|PUBLIC KEY|(?:[A-Z0-9]+ )*PRIVATE KEY)-----\r?\n[A-Za-z0-9+/=]{16,}", data
+        )
+        if has_key_material or suffix in PRIVATE_SUFFIXES or (
             is_environment and not basename.endswith('.example')
         ):
             errors.append(f'{name}: credential file must stay outside Git')

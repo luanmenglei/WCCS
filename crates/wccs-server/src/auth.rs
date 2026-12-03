@@ -8,7 +8,14 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use tokio_postgres::Transaction;
 use wccs_protocol::{digest, now, token};
 
@@ -17,10 +24,124 @@ pub struct Session {
     pub operator_id: String,
     pub version: i64,
     pub csrf: String,
-    pub expires: i64,
+    browser: Option<Arc<BrowserSession>>,
 }
 
-pub type Sessions = HashMap<String, Session>;
+const SESSIONS_PER_OPERATOR: usize = 128;
+const SESSION_SECONDS: i64 = 8 * 3600;
+
+struct BrowserSession {
+    expires: i64,
+    deadline: Instant,
+    revoked: AtomicBool,
+    ended: tokio::sync::Notify,
+}
+
+impl Session {
+    fn browser(operator_id: String, version: i64) -> Self {
+        Self {
+            operator_id,
+            version,
+            csrf: token(),
+            browser: Some(Arc::new(BrowserSession {
+                expires: now() + SESSION_SECONDS,
+                deadline: Instant::now() + Duration::from_secs(SESSION_SECONDS as u64),
+                revoked: AtomicBool::new(false),
+                ended: tokio::sync::Notify::new(),
+            })),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_browser() -> (Self, impl FnOnce()) {
+        let session = Self::browser("synthetic".into(), 1);
+        let registration = StoredSession(session.clone());
+        (session, move || drop(registration))
+    }
+
+    pub(crate) fn scheduled(operator_id: String, version: i64) -> Self {
+        Self {
+            operator_id,
+            version,
+            csrf: String::new(),
+            browser: None,
+        }
+    }
+
+    fn active_at(&self, wall: i64, instant: Instant) -> bool {
+        self.browser.as_ref().is_none_or(|browser| {
+            wall < browser.expires
+                && instant < browser.deadline
+                && !browser.revoked.load(Ordering::Acquire)
+        })
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active_at(now(), Instant::now())
+    }
+
+    pub(crate) async fn ended(&self) {
+        let Some(browser) = &self.browser else {
+            return std::future::pending().await;
+        };
+        // Register before checking the flag so a concurrent logout cannot be missed.
+        let revoked = browser.ended.notified();
+        tokio::pin!(revoked);
+        while self.is_active() {
+            // Recheck the wall clock even if it jumps ahead of the monotonic deadline.
+            let until = browser
+                .deadline
+                .min(Instant::now() + Duration::from_secs(1));
+            tokio::select! {
+                _ = &mut revoked => return,
+                _ = tokio::time::sleep_until(until.into()) => {}
+            }
+        }
+    }
+}
+
+// A request may already hold a clone while it waits for the configuration fence.
+struct StoredSession(Session);
+
+impl Drop for StoredSession {
+    fn drop(&mut self) {
+        if let Some(browser) = &self.0.browser {
+            browser.revoked.store(true, Ordering::Release);
+            browser.ended.notify_waiters();
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Sessions(HashMap<String, StoredSession>);
+
+impl Sessions {
+    fn register(&mut self, key: String, session: Session, previous: Option<&str>) {
+        let wall = now();
+        let instant = Instant::now();
+        self.0.retain(|_, stored| stored.0.active_at(wall, instant));
+        if let Some(previous) = previous {
+            self.0.remove(&digest(previous));
+        }
+        let same_operator = self
+            .0
+            .iter()
+            .filter(|(_, stored)| stored.0.operator_id == session.operator_id);
+        if same_operator.clone().count() >= SESSIONS_PER_OPERATOR {
+            let oldest = same_operator
+                .min_by_key(|(_, stored)| stored.0.browser.as_ref().map(|b| b.deadline))
+                .map(|(key, _)| key.clone());
+            if let Some(key) = oldest {
+                self.0.remove(&key);
+            }
+        }
+        self.0.insert(key, StoredSession(session));
+    }
+
+    pub(crate) fn revoke_operator(&mut self, id: &str) {
+        self.0.retain(|_, stored| stored.0.operator_id != id);
+    }
+}
 
 #[derive(Clone, Serialize)]
 pub struct Identity {
@@ -62,7 +183,7 @@ pub async fn authorize_snapshot(
     permission: Permission,
 ) -> ApiResult<Identity> {
     let row = tx.query_opt("SELECT id,username,display_name,role,all_rooms,room_ids,version FROM operators WHERE id=$1 AND enabled AND version=$2", &[&session.operator_id,&session.version]).await?
-        .filter(|_| session.expires > now())
+        .filter(|_| session.is_active())
         .ok_or_else(|| ApiError::unauthorized("账号或权限已变化，请重新登录并核对当前授权"))?;
     let identity = Identity {
         id: row.get(0),
@@ -213,10 +334,12 @@ fn cookie(headers: &HeaderMap) -> Option<&str> {
 
 pub async fn admin(app: &App, headers: &HeaderMap, write: bool) -> ApiResult<Session> {
     let key = digest(cookie(headers).unwrap_or_default());
-    let mut sessions = app.sessions.lock().await;
-    sessions.retain(|_, session| session.expires > now());
+    let sessions = app.sessions.lock().await;
     let session = sessions
+        .0
         .get(&key)
+        .map(|stored| &stored.0)
+        .filter(|session| session.is_active())
         .ok_or_else(|| ApiError::unauthorized("管理员会话已失效，请登录"))?;
     if let Some(binding) = headers.get("x-wccs-session")
         && binding.to_str().ok() != Some(session.csrf.as_str())
@@ -313,25 +436,15 @@ pub async fn login(
     let row = row.unwrap();
     let mut db = app.db.lock().await?;
     let tx = db.transaction().await?;
-    let session = Session {
-        csrf: token(),
-        expires: now() + 8 * 3600,
-        operator_id: row.get(0),
-        version: row.get(2),
-    };
+    let session = Session::browser(row.get(0), row.get(2));
     let identity = authorize(&tx, &session, Permission::Read).await?;
     let response = session_value(&session, &identity);
-    let credential = token();
-    let mut sessions = app.sessions.lock().await;
-    sessions.retain(|_, session| session.expires > now());
-    if let Some(previous) = cookie(&headers) {
-        sessions.remove(&digest(previous));
-    }
-    if sessions.len() >= 128 {
-        return Err(ApiError::new(429, "管理员会话数量达到上限"));
-    }
-    sessions.insert(digest(&credential), session);
     tx.commit().await?;
+    let credential = token();
+    app.sessions
+        .lock()
+        .await
+        .register(digest(&credential), session, cookie(&headers));
     let secure = if app.config.origin.starts_with("https://") {
         "; Secure"
     } else {
@@ -356,6 +469,7 @@ pub async fn logout(State(app): State<App>, headers: HeaderMap) -> ApiResult<Res
     app.sessions
         .lock()
         .await
+        .0
         .remove(&digest(cookie(&headers).unwrap_or_default()));
     Ok((
         [(
@@ -367,7 +481,7 @@ pub async fn logout(State(app): State<App>, headers: HeaderMap) -> ApiResult<Res
         .into_response())
 }
 
-pub fn credential_hash(headers: &HeaderMap) -> ApiResult<String> {
+pub(crate) fn device_credential(headers: &HeaderMap) -> ApiResult<&str> {
     let credential = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -376,7 +490,38 @@ pub fn credential_hash(headers: &HeaderMap) -> ApiResult<String> {
     if credential.len() != 64 {
         return Err(ApiError::unauthorized("设备认证失败"));
     }
-    Ok(digest(credential))
+    Ok(credential)
+}
+
+pub fn credential_hash(headers: &HeaderMap) -> ApiResult<String> {
+    Ok(digest(device_credential(headers)?))
+}
+
+pub(crate) async fn device_transfer_slot<'a>(
+    headers: &HeaderMap,
+    slots: &'a tokio::sync::Semaphore,
+    waiters: &tokio::sync::Semaphore,
+    database: &crate::database::Database,
+    message: &'static str,
+) -> ApiResult<tokio::sync::SemaphorePermit<'a>> {
+    device_credential(headers)?;
+    if let Ok(slot) = slots.try_acquire() {
+        return Ok(slot);
+    }
+    let busy = || ApiError::new(429, message);
+    let _waiting = waiters.try_acquire().map_err(|_| busy())?;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        // Authenticate before joining the FIFO. Release the database while waiting.
+        {
+            let mut db = database.lock().await?;
+            let tx = db.transaction().await?;
+            device(&tx, headers).await?;
+            tx.commit().await?;
+        }
+        slots.acquire().await.map_err(|_| busy())
+    })
+    .await
+    .map_err(|_| busy())?
 }
 
 // The caller holds the configuration fence through authentication and mutation.
@@ -393,4 +538,69 @@ pub async fn device(
         return Err(ApiError::forbidden("设备身份不匹配"));
     }
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_quota_and_replacement_revoke_only_affected_sessions() {
+        let mut sessions = Sessions::default();
+        let mut stored = Session::browser("viewer".into(), 1);
+        // Make the ordering deterministic even on clocks with coarse resolution.
+        Arc::get_mut(stored.browser.as_mut().unwrap())
+            .unwrap()
+            .deadline = Instant::now() + Duration::from_secs(60);
+        let oldest = stored.clone();
+        sessions.register(digest("first"), stored, None);
+        for n in 1..SESSIONS_PER_OPERATOR {
+            sessions.register(
+                digest(&n.to_string()),
+                Session::browser("viewer".into(), 1),
+                None,
+            );
+        }
+        let admin = Session::browser("admin".into(), 1);
+        sessions.register(digest("admin"), admin.clone(), None);
+        assert!(oldest.active_at(now(), Instant::now()));
+        let latest = Session::browser("viewer".into(), 1);
+        sessions.register(digest("last"), latest.clone(), None);
+        assert!(!oldest.active_at(now(), Instant::now()));
+        assert!(admin.active_at(now(), Instant::now()));
+        assert_eq!(sessions.0.len(), SESSIONS_PER_OPERATOR + 1);
+        sessions.register(
+            digest("switched"),
+            Session::browser("admin".into(), 1),
+            Some("last"),
+        );
+        assert!(!latest.active_at(now(), Instant::now()));
+        sessions.revoke_operator("viewer");
+        assert_eq!(sessions.0.len(), 2);
+        assert!(admin.active_at(now(), Instant::now()));
+    }
+
+    #[tokio::test]
+    async fn waiting_session_ends_at_its_deadline_without_a_logout() {
+        let mut session = Session::browser("admin".into(), 1);
+        Arc::get_mut(session.browser.as_mut().unwrap())
+            .unwrap()
+            .deadline = Instant::now() + Duration::from_millis(25);
+        tokio::time::timeout(Duration::from_secs(2), session.ended())
+            .await
+            .unwrap();
+        assert!(!session.is_active());
+    }
+
+    #[test]
+    fn browser_session_expires_at_either_time_limit() {
+        let session = Session::browser("admin".into(), 1);
+        let browser = session.browser.as_ref().unwrap();
+        assert!(session.active_at(
+            browser.expires - 1,
+            browser.deadline - Duration::from_secs(1)
+        ));
+        assert!(!session.active_at(browser.expires - 3600, browser.deadline));
+        assert!(!session.active_at(browser.expires, browser.deadline - Duration::from_secs(60)));
+    }
 }

@@ -60,7 +60,7 @@ export function accountLabel(
 ) {
   if (!account || account.adapter === "unavailable") return "登录适配尚未就绪";
   const phases = {
-    teaching: "教学可用",
+    teaching: account.teaching_enabled ? "教学可用" : "教学账户未确认启用",
     preparing: "准备中",
     login_pending: "等待登录确认",
     controlled: "比赛账户已登录",
@@ -74,7 +74,12 @@ export function accountLabel(
       : policy?.state === "recovery_failed"
         ? " · 策略恢复待处理"
         : "";
-  return `${account.adapter === "simulation" ? "模拟" : "Windows 测试"} · ${phases[account.phase]} · ${account.detail}${policyText}`;
+  const detail =
+    account.detail === "native_adapter_unavailable" &&
+    account.adapter === "windows_test"
+      ? "本机登录或电源通信未就绪，客户端正在重试"
+      : account.detail;
+  return `${account.adapter === "simulation" ? "模拟" : "Windows 测试"} · ${phases[account.phase]} · ${detail}${policyText}`;
 }
 export const commandSchema = z.object({
   protocol_version: z.literal(1),

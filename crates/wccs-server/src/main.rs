@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::{fs, path::Path};
 use wccs_protocol::token;
 use wccs_server::Config;
@@ -7,14 +9,30 @@ use wccs_server::Config;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() != 3 || !matches!(args[1].as_str(), "--init" | "--config" | "--check-standby") {
+    let standby = args.get(1).is_some_and(|flag| flag == "--check-standby");
+    if !(standby && matches!(args.len(), 3 | 4)
+        || args.len() == 3 && matches!(args[1].as_str(), "--init" | "--config"))
+    {
         return Err(
-            "用法 wccs-server (--init | --check-standby | --config) SERVER_CONFIG.json".into(),
+            "用法 wccs-server (--init | --config) SERVER_CONFIG.json 或 --check-standby SERVER_CONFIG.json [WEB_MANIFEST_SHA256]".into(),
         );
     }
     let path = Path::new(&args[2]);
     if args[1] == "--init" {
-        if path.exists() || path.with_file_name("admin-access.json").exists() {
+        let access_path = path.with_file_name("admin-access.json");
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Err("请指定服务配置文件名".into());
+        };
+        #[cfg(windows)]
+        let reserved = name
+            .trim_end_matches(['.', ' '])
+            .eq_ignore_ascii_case("admin-access.json");
+        #[cfg(not(windows))]
+        let reserved = name == "admin-access.json";
+        if reserved {
+            return Err("请为服务配置选择独立于 admin-access.json 的文件名".into());
+        }
+        if path.exists() || access_path.exists() {
             return Err("初始化目标已有配置或登录材料，请使用独立目录".into());
         }
         let password = token();
@@ -25,22 +43,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_string();
         let config = Config { domjudge_config: None, bind: "127.0.0.1:8787".into(), origin: "http://127.0.0.1:8787".into(), database_url: "host=127.0.0.1 port=55432 user=wccs dbname=wccs connect_timeout=5 options='-c statement_timeout=10000'".into(), static_dir: "web/dist".into(), trusted_proxies: vec![], admin_username: "admin".into(), admin_password_hash: hash };
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            let mut directories = fs::DirBuilder::new();
+            directories.recursive(true);
+            #[cfg(unix)]
+            directories.mode(0o700);
+            directories.create(parent)?;
         }
-        let access_path = path.with_file_name("admin-access.json");
-        // create_new prevents accidentally replacing an existing deployment identity.
-        let mut access = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&access_path)?;
+        let mut private_file = fs::OpenOptions::new();
+        private_file.write(true).create_new(true);
+        #[cfg(unix)]
+        private_file.mode(0o600);
+        let mut access = private_file.open(&access_path)?;
         serde_json::to_writer_pretty(
             &mut access,
             &serde_json::json!({"username": "admin", "password": password}),
         )?;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
+        let mut file = private_file.open(path)?;
         serde_json::to_writer_pretty(&mut file, &config)?;
         println!(
             "已创建配置 {}，登录材料保存在 {}",
@@ -50,8 +68,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let config: Config = serde_json::from_slice(&fs::read(path)?)?;
-    if args[1] == "--check-standby" {
-        println!("{}", wccs_server::deployment::check_standby(&config).await?);
+    if standby {
+        let report = wccs_server::deployment::check_standby(&config).await?;
+        if args
+            .get(3)
+            .is_some_and(|expected| report["web_manifest_sha256"].as_str() != Some(expected))
+        {
+            return Err("Web 发布清单与指定版本的 SHA-256 不符".into());
+        }
+        println!("{report}");
         return Ok(());
     }
     let address = wccs_server::listen_address(&config)?;

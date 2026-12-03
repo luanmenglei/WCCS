@@ -485,6 +485,11 @@ const EXPIRE_COMMANDS: &str = "
     UPDATE waiting_commands SET stage='expired',updated_at=$1
     WHERE expires_at<=$1 AND stage NOT IN ('failed','cancelled','expired')";
 
+pub(crate) async fn cancel_device(tx: &Transaction<'_>, device: &str) -> ApiResult<()> {
+    tx.execute("UPDATE waiting_commands SET stage='cancelled',updated_at=$2 WHERE device_id=$1 AND stage NOT IN ('cancelled','expired','failed')", &[&device,&now()]).await?;
+    Ok(())
+}
+
 pub async fn expire(tx: &Transaction<'_>) -> ApiResult<()> {
     // Management retires grants for the whole fleet, including offline devices.
     tx.execute(CANCEL_REVOKED, &[&now()]).await?;

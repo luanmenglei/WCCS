@@ -287,6 +287,10 @@ pub async fn action(
         &[&input.device_id, &next],
     )
     .await?;
+    if matches!(input.action.as_str(), "disable" | "revoke") {
+        crate::distribution::expire_device_jobs(&tx, &input.device_id).await?;
+        crate::waiting::cancel_device(&tx, &input.device_id).await?;
+    }
     event(&tx, &input.device_id, &input.action, &input.request_id).await?;
     let response = management::remember(
         &tx,

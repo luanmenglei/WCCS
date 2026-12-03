@@ -30,6 +30,8 @@ export async function api(
   const response = await fetch(`/api/${path}`, {
     method: body === undefined ? "GET" : "POST",
     credentials: "same-origin",
+    mode: "same-origin",
+    redirect: "manual",
     headers: {
       ...(path !== "login" && sessionBinding
         ? { "X-WCCS-Session": sessionBinding }
@@ -55,6 +57,8 @@ export async function api(
     throw new ApiError("无法连接服务，请检查网络或等待服务恢复", 0);
   });
   if (owner !== generation) throw new ApiError("旧会话响应已失效", 0);
+  if (response.type === "opaqueredirect")
+    throw new ApiError("服务入口返回重定向，请核对管理台地址和代理配置", 0);
   if (!response.ok) {
     const text = await response.text();
     let message = `请求失败（${response.status}）`;

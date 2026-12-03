@@ -375,6 +375,10 @@ export function ContestControl({
               DOMjudge 当前
               {phases[preview.remote.phase] ?? preview.remote.phase}，版本{" "}
               {preview.remote.revision}。
+              {action === "start" &&
+                (preview.remote.phase === "scheduled"
+                  ? "将先关闭评测端自动开赛与提交，全部所选桌面就绪后再开赛。"
+                  : "评测端已开赛，核对选手桌面期间比赛继续计时。")}
             </p>
             <table>
               <thead>

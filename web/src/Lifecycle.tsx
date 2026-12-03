@@ -76,11 +76,13 @@ const actions: Record<string, { label: string; impact: string }> = {
   },
   disable: {
     label: "禁用设备",
-    impact: "暂停后续任务领取，保留座位占用。已经开始的只读检查可以回传。",
+    impact:
+      "保留座位占用，暂停领取任务。当前资料分发和桌面控制授权会终止，已开始的只读检查仍可回传。",
   },
   enable: {
     label: "启用设备",
-    impact: "恢复未过期任务领取。过期任务需要重新检查。",
+    impact:
+      "恢复领取有效任务。资料分发需要补发，桌面控制需要重新下达，过期检查需要重新发起。",
   },
   revoke: {
     label: "撤销凭据",

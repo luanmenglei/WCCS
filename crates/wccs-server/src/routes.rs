@@ -184,12 +184,20 @@ async fn authenticate_receipt(
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    {
-        let mut db = app.db.lock().await?;
+    auth::device_credential(request.headers())?;
+    let device = {
+        let _admission = app
+            .receipt_admissions
+            .try_acquire()
+            .map_err(|_| ApiError::new(429, "维护回执认证繁忙，请稍后重试"))?;
+        let mut db = app.receipt_admission_db.lock().await?;
         let tx = db.transaction().await?;
-        auth::device(&tx, request.headers()).await?;
-        tx.commit().await?;
-    }
+        auth::device(&tx, request.headers()).await?
+    };
+    let _device = app
+        .receipt_devices
+        .try_acquire(device, "该设备已有维护回执正在处理，请稍后重试")
+        .await?;
     let _permit = app
         .receipt_slots
         .try_acquire()

@@ -87,6 +87,10 @@ async fn plan(tx: &Transaction<'_>, input: &Write, actor: &auth::Identity) -> Ap
             Some("offline")
         } else if !shutdown && session.is_none() {
             Some("no_session")
+        } else if matches!(input.template, Template::Recovery { .. })
+            && !capabilities.as_ref().and_then(Value::as_array).is_some_and(|caps| caps.iter().any(|cap| cap == "recovery-root-v1"))
+        {
+            Some("recovery_client_upgrade_required")
         } else if capabilities.as_ref().is_none_or(|v| {
             !v.as_array().is_some_and(|caps| {
                 caps.iter().any(|c| c == input.template.capability())
@@ -342,6 +346,12 @@ async fn poll_response(
     {
         capabilities.push("desktop-files-v1".into());
     }
+    let root_binding = headers
+        .get("x-wccs-recovery-root")
+        .is_some_and(|v| v == "1");
+    if root_binding {
+        capabilities.push("recovery-root-v1".into());
+    }
     if volume_policy {
         capabilities.push("deployment-volume-v1".into());
     }
@@ -354,13 +364,14 @@ async fn poll_response(
         instance_id=$2,session_key=$3,adapter=$4,capabilities=$5,last_seen=$6",
         &[&device,&input.instance_id,&input.session_key,&input.adapter,&json!(capabilities),&now()]).await?;
         // Recheck credentials, actor authority, connection and identity on every active lease.
-        let row=tx.query_opt("SELECT CASE WHEN $5 THEN to_jsonb(j.command_digest) ELSE COALESCE(j.delivery_command,j.command) END,j.id,j.command_digest='' FROM maintenance_jobs j JOIN devices d ON d.id=j.device_id
+        let row=tx.query_opt("SELECT CASE WHEN $5 THEN to_jsonb(j.command_digest) ELSE COALESCE(j.delivery_command,j.command) END,j.id,j.command_digest='',j.recovery_template#>>'{options,action}' IN ('archive','clean','reboot') AS needs_predecessor FROM maintenance_jobs j JOIN devices d ON d.id=j.device_id
         JOIN operators o ON o.id=j.actor_id JOIN control_devices c ON c.device_id=d.id
         WHERE d.id=$1 AND d.lifecycle='enabled' AND j.stage IN ('queued','accepted','executing') AND j.expires_at>$2 AND NOT j.cancel_requested
         AND o.enabled AND o.version=j.actor_version AND o.role<>'viewer'
         AND (o.all_rooms OR (cardinality(j.room_ids)>0 AND j.room_ids<@o.room_ids AND device_room_scope(d.id)<@o.room_ids))
         AND j.grant_connection=c.connection_id AND j.grant_epoch=c.server_epoch AND c.connected AND c.last_seen>$2-15 AND c.instance_id=$3 AND (c.session_key=$4 OR (j.command#>>'{template,operation}'='shutdown' AND c.session_key IS NULL AND $4::text IS NULL))
         AND (j.command#>>'{template,operation}'<>'shutdown' OR ($7 AND o.role='admin'))
+        AND ($8 OR j.command#>>'{template,operation}'<>'recovery')
         AND ($6 OR j.command#>>'{template,options,scope}' IS DISTINCT FROM 'volume')
         AND j.command->>'instance_id'=$3 AND j.command->>'session_key'=COALESCE($4,'')
         AND (j.command->>'generation')::bigint=d.enrollment_generation
@@ -369,7 +380,20 @@ async fn poll_response(
         AND (j.command->'preparation' IS NULL OR (c.actual->'account'->>'adapter'='windows_test' AND c.actual->'account'->>'phase'='controlled' AND c.actual->'account'->>'account'='owned' AND c.actual->'account'->>'desktop_confirmed'='true' AND c.actual->'account'->>'target_sid'=c.actual->'account'->>'observed_sid'))
         AND (j.command->'preparation' IS NULL OR ((j.command->'preparation'->>'version')::bigint=(SELECT max(version) FROM preparation_profiles) AND (j.command->'preparation'->'profile'->>'tool_version')::bigint=(SELECT version FROM configuration_head WHERE id=1)))
         AND (j.command->'identity'->>'room_id'='' OR EXISTS(SELECT 1 FROM rooms r JOIN seats s ON s.room_id=r.id WHERE r.id=j.command->'identity'->>'room_id' AND r.version=(j.command->'identity'->>'room_version')::bigint AND s.id=j.command->'identity'->>'seat_id' AND EXISTS (SELECT 1 FROM bound_seat_devices b WHERE b.seat_id=s.id AND b.device_id=d.id)))
-        ORDER BY j.created_at,j.id LIMIT 1",&[&device,&now(),&input.instance_id,&input.session_key,&compact,&volume_policy,&shutdown]).await?;
+        ORDER BY j.created_at,j.id LIMIT 1",&[&device,&now(),&input.instance_id,&input.session_key,&compact,&volume_policy,&shutdown,&root_binding]).await?;
+        if let Some(selected) = &row
+            && selected.get::<_, Option<bool>>("needs_predecessor") == Some(true)
+            && !crate::recovery::predecessor_confirmed(&tx, selected.get(1)).await?
+        {
+            crate::recovery::reject_delivery(&tx, selected.get(1), "recovery_predecessor_invalid")
+                .await?;
+            tx.commit().await?;
+            return Ok(Json(if compact {
+                json!({"schema_version":1,"server_time":now(),"command_digest":null})
+            } else {
+                json!({"schema_version":1,"server_time":now(),"command":null})
+            }));
+        }
         if let Some(row) = &row
             && row.get::<_, bool>(2)
         {
@@ -414,6 +438,9 @@ pub async fn result(
     headers: HeaderMap,
     Json(input): Json<TaskResult>,
 ) -> ApiResult<Json<Value>> {
+    if input.recovery.is_some() && input.stage != "succeeded" {
+        return Err(ApiError::bad("仅成功的恢复回执可以提交清单"));
+    }
     if !input.valid() {
         return Err(ApiError::bad("维护结果格式无效"));
     }
@@ -435,6 +462,16 @@ pub async fn result(
     }
     if let Template::Recovery { options } = &command.template {
         if input.stage == "succeeded" {
+            if crate::recovery::completion_detail(options) != Some(input.detail.as_str())
+                || input.steps.iter().any(|step| step.outcome == "failed")
+            {
+                return Err(ApiError::conflict("成功回执与本次恢复步骤不符"));
+            }
+            if options.action != "inspect"
+                && !crate::recovery::predecessor_confirmed(&tx, &input.job_id).await?
+            {
+                return Err(ApiError::conflict("前一步回执无效，请重新检查"));
+            }
             let manifest = input
                 .recovery
                 .as_ref()

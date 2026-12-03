@@ -562,6 +562,16 @@ impl Harness {
             .await
             .unwrap()
     }
+    async fn root_device(&self, path: &str, credential: &str, body: &Value) -> Response {
+        self.client
+            .post(format!("{}/api/device/{path}", self.url))
+            .header("x-wccs-recovery-root", "1")
+            .bearer_auth(credential)
+            .json(body)
+            .send()
+            .await
+            .unwrap()
+    }
     async fn state(&self) -> Value {
         let response = self
             .client
@@ -1016,7 +1026,7 @@ async fn seating_migration_binding_and_concurrency() {
             .await
             .unwrap()
             .get::<_, i32>(0),
-        22
+        23
     );
     let mut room = room_input("A", 2, 3);
     room["seats"][0]["expected_ip"] = json!("127.0.0.1");
@@ -1891,6 +1901,17 @@ async fn operators_scopes_events_and_recovery() {
         admin.post("operators", &second_admin)
     );
     assert_eq!(expect_ok(a).await, expect_ok(b).await);
+    let other_admin = admin
+        .identity("admin-two", "synthetic-operator-password")
+        .await;
+    let mut other_payload = second_admin.clone();
+    for password in ["synthetic-operator-password", "another-synthetic-password"] {
+        other_payload["password"] = json!(password);
+        assert_eq!(
+            other_admin.post("operators", &other_payload).await.status(),
+            403
+        );
+    }
     let operator = admin
         .identity("ROOM-A", "synthetic-operator-password")
         .await;

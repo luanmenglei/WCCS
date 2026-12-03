@@ -74,6 +74,16 @@ test("login route and simulated recovery evidence remain explicit", () => {
     detail: "recovery_conflict",
   });
   assert.match(accountLabel(account), /模拟.*恢复失败/);
+  assert.match(
+    accountLabel({
+      ...account,
+      adapter: "windows_test",
+      phase: "teaching",
+      teaching_enabled: true,
+      detail: "native_adapter_unavailable",
+    }),
+    /教学可用.*本机登录或电源通信未就绪/,
+  );
   assert.equal(accountLabel(undefined), "登录适配尚未就绪");
   const item = waitingItemSchema.parse({
     command: { ...command, action: "prepare_login" },

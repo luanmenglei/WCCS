@@ -8,6 +8,9 @@ mod capacity;
 #[path = "distribution.rs"]
 mod distribution;
 
+#[path = "distribution_receipts.rs"]
+mod distribution_receipts;
+
 #[path = "recovery.rs"]
 mod recovery;
 
@@ -115,6 +118,10 @@ impl Fixture {
         })
         .await
         .expect("WebSocket cleanup must finish before removing its schema");
+        self.shutdown().await;
+    }
+
+    async fn shutdown(self) {
         self.server.abort();
         let _ = self.server.await;
         drop(self.app);
@@ -435,6 +442,28 @@ async fn image_registration_window_approval_retry_and_conflict() {
         .unwrap();
     replace["targets"][0]["review_token"] = refreshed["review_token"].clone();
     expect_ok(f.admin.post("images/action", &replace).await).await;
+    let mut old_material = input.clone();
+    old_material["bootstrap_status"] = json!("bootstrap_failed");
+    let other_source = Client::builder()
+        .local_address(std::net::IpAddr::from([127, 0, 0, 2]))
+        .build()
+        .unwrap();
+    let retry = other_source
+        .post(format!("{}/api/device/image-register", f.admin.url))
+        .json(&old_material)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expect_ok(retry).await["status"], "approved");
+    let evidence =
+        f.db.query_one(
+            "SELECT bootstrap_status,observed_ip FROM image_applications WHERE id=$1",
+            &[&first["application_id"].as_str().unwrap()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(evidence.get::<_, &str>(0), "");
+    assert_eq!(evidence.get::<_, &str>(1), "127.0.0.1");
     assert_eq!(
         f.admin
             .device(
@@ -785,6 +814,22 @@ async fn competition_configuration_checks_paths_and_client_capability() {
     save["profile"]["competition"]["judge_url"] = json!("https://user:secret@judge.test");
     assert_eq!(f.admin.post("preparation", &save).await.status(), 400);
     save["profile"]["competition"]["judge_url"] = json!("https://judge.test");
+    for path in [
+        "Manifest.JSON/index",
+        "CoNtEsT.JsOn/cache",
+        "SUBMIT.PS1/nested",
+    ] {
+        let mut conflict = save.clone();
+        conflict["profile"]["package"]["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"path":path,"content":content,"sha256":wccs_protocol::digest(content)}));
+        assert_eq!(f.admin.post("preparation", &conflict).await.status(), 400);
+    }
+    let mut conflict = save.clone();
+    conflict["profile"]["links"] =
+        json!([{"kind":"tool","name":"比赛终端","tool_id":"powershell"}]);
+    assert_eq!(f.admin.post("preparation", &conflict).await.status(), 400);
     expect_ok(f.admin.post("preparation", &save).await).await;
     let mut runtime = json!({"schema_version":1,"instance_id":"host-one","session_key":"session-one",
         "adapter":"service","capabilities":["identify-v1","preparation-v1"]});
@@ -870,6 +915,141 @@ async fn domjudge_jobs_require_global_authority_and_explicit_restart_review() {
     assert_eq!(row.get::<_, String>(1), "server_restarted_review_required");
     drop(restarted);
     ws.close(None).await.unwrap();
+    f.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires WCCS_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn maintenance_receipts_share_capacity_between_devices_and_release_on_timeout() {
+    use axum::{
+        body::{Body, Bytes},
+        http::Request,
+    };
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
+
+    let f = Fixture::new().await;
+    let other = token();
+    f.db.execute(
+        "UPDATE devices SET credential_hash=$1 WHERE id='device-2'",
+        &[&wccs_protocol::digest(&other)],
+    )
+    .await
+    .unwrap();
+    let mut ws = socket_for(&f.admin, &f.credential, "device-1").await;
+    poll(&mut ws, &observation()).await.unwrap();
+    let runtime = json!({"schema_version":1,"instance_id":"host-one","session_key":"session-one","adapter":"local_test","capabilities":["identify-v1"]});
+    expect_ok(
+        f.admin
+            .device("maintenance/poll", &f.credential, &runtime)
+            .await,
+    )
+    .await;
+    let mut operation = json!({"request_id":token(),"template_version":1,"targets":["device-1"],"template":{"operation":"identify","duration_seconds":30}});
+    let preview = expect_ok(f.admin.post("maintenance/preview", &operation).await).await;
+    operation["preview_token"] = preview["preview_token"].clone();
+    expect_ok(f.admin.post("maintenance/commit", &operation).await).await;
+    let reply = expect_ok(
+        f.admin
+            .device("maintenance/poll", &f.credential, &runtime)
+            .await,
+    )
+    .await;
+    let command = &reply["command"];
+    let result = json!({"schema_version":1,"job_id":command["job_id"],"command_digest":wccs_protocol::digest(&command.to_string()),"stage":"accepted","detail":"persisted"});
+
+    let service = TowerToHyperService::new(router(f.app.clone()));
+    let request = |credential: &str| {
+        Request::post("/api/device/maintenance/result")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {credential}"))
+    };
+    let unread = || {
+        Body::from_stream(futures_util::stream::poll_fn(
+            |_| -> std::task::Poll<Option<std::io::Result<Bytes>>> {
+                panic!("rejected receipt body was read")
+            },
+        ))
+    };
+    let (started, reading) = tokio::sync::oneshot::channel();
+    let body = Body::from_stream(futures_util::stream::once(async move {
+        started.send(()).unwrap();
+        std::future::pending::<std::io::Result<Bytes>>().await
+    }));
+    let control = f.app.db.lock().await.unwrap();
+    let stalled = tokio::spawn(service.call(request(&other).body(body).unwrap()));
+    tokio::time::timeout(Duration::from_secs(3), reading)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        service
+            .call(request("bad").body(unread()).unwrap())
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        service
+            .call(
+                request(&other)
+                    .header("x-wccs-device-id", "device-1")
+                    .body(unread())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        service
+            .call(request(&other).body(unread()).unwrap())
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+    let ack = expect_ok(
+        f.admin
+            .device("maintenance/result", &f.credential, &result)
+            .await,
+    )
+    .await;
+    assert_eq!(ack["accepted"], true);
+    assert_eq!(
+        expect_ok(
+            f.admin
+                .device("maintenance/result", &f.credential, &result)
+                .await
+        )
+        .await,
+        ack
+    );
+    drop(control);
+    ws.close(None).await.unwrap();
+
+    let timeout = tokio::time::timeout(Duration::from_secs(20), stalled)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(timeout.status(), 504);
+    assert_eq!(timeout.headers()["cache-control"], "no-store");
+    assert_eq!(f.app.receipt_slots.available_permits(), 2);
+    assert_eq!(
+        service
+            .call(
+                request(&other)
+                    .body(Body::from(result.to_string()))
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
     f.finish().await;
 }
 
@@ -1192,7 +1372,40 @@ async fn standby_check_and_readiness_do_not_take_control() {
     candidate.static_dir = web.to_str().unwrap().into();
     assert!(check_standby(&candidate).await.is_err());
     std::fs::write(web.join("index.html"), "<title>WCCS</title>").unwrap();
+    assert!(check_standby(&candidate).await.is_err());
+    let entries = [
+        (
+            "index.html",
+            r#"<script type="module" src="/app.js"></script><link rel="stylesheet" href="/app.css">"#,
+        ),
+        ("app.js", "document.title = 'WCCS'"),
+        ("app.css", "body { color: black }"),
+        ("assets/font.woff", "synthetic font"),
+    ];
+    std::fs::create_dir(web.join("assets")).unwrap();
+    let mut files = Vec::new();
+    for (name, content) in entries {
+        std::fs::write(web.join(name), content).unwrap();
+        files.push((name, wccs_protocol::digest(content)));
+    }
+    let manifest = json!({"version":1,"files":files}).to_string();
+    std::fs::write(web.join("wccs-web-manifest.json"), &manifest).unwrap();
     let report = check_standby(&candidate).await.unwrap();
+    assert_eq!(
+        report["web_manifest_sha256"],
+        wccs_protocol::digest(&manifest)
+    );
+    assert_eq!(report["web_file_count"], entries.len());
+    for (name, content) in entries {
+        std::fs::remove_file(web.join(name)).unwrap();
+        assert!(check_standby(&candidate).await.is_err());
+        std::fs::write(web.join(name), "changed").unwrap();
+        assert!(check_standby(&candidate).await.is_err());
+        std::fs::write(web.join(name), content).unwrap();
+    }
+    std::fs::write(web.join("unexpected"), "unlisted").unwrap();
+    assert!(check_standby(&candidate).await.is_err());
+    std::fs::remove_file(web.join("unexpected")).unwrap();
     assert_eq!(report["migration_required"], false);
     assert_eq!(report["database_read_only"], false);
     assert_eq!(f.admin.get("ready").await.status(), 200);
@@ -1206,12 +1419,12 @@ async fn standby_check_and_readiness_do_not_take_control() {
     );
     assert_eq!(f.admin.get("health").await.status(), 200);
     assert_eq!(f.admin.get("ready").await.status(), 503);
-    f.db.batch_execute("UPDATE schema_version SET version=22")
+    let original_schema: i32 = serde_json::from_value(report["database_schema"].clone()).unwrap();
+    f.db.execute("UPDATE schema_version SET version=$1", &[&original_schema])
         .await
         .unwrap();
     assert_eq!(f.admin.get("ready").await.status(), 200);
-    std::fs::remove_file(web.join("index.html")).unwrap();
-    std::fs::remove_dir(web).unwrap();
+    std::fs::remove_dir_all(web).unwrap();
     drop(owner);
     tokio::time::timeout(Duration::from_secs(4), async {
         while ControllerLease::acquire(&f.app.config)
@@ -1226,6 +1439,107 @@ async fn standby_check_and_readiness_do_not_take_control() {
     .unwrap();
     ws.close(None).await.unwrap();
     f.finish().await;
+}
+
+async fn wait_for_fence(blocker: &tokio_postgres::Transaction<'_>, writer_pid: i32) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if blocker
+                .query_one(
+                    "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
+                    &[&writer_pid],
+                )
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("request must reach the authorization fence");
+}
+
+#[tokio::test]
+#[ignore = "requires WCCS_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn logout_invalidates_a_write_waiting_for_authorization() {
+    let mut f = Fixture::new().await;
+    let writer_pid = backend(&f.app.db.lock().await.unwrap()).await;
+    let blocker = f.db.transaction().await.unwrap();
+    blocker
+        .query_one(
+            "SELECT version FROM configuration_head WHERE id=1 FOR UPDATE",
+            &[],
+        )
+        .await
+        .unwrap();
+    let old = f.admin.clone();
+    let request = json!({"request_id":token(),"contest_id":"contest","remote_contest_id":"demo","previous":null});
+    let pending = tokio::spawn(async move { old.post("domjudge/bind", &request).await });
+    wait_for_fence(&blocker, writer_pid).await;
+    expect_ok(f.admin.post("logout", &json!({})).await).await;
+    blocker.commit().await.unwrap();
+    assert_eq!(pending.await.unwrap().status(), 401);
+    assert_eq!(f.admin.get("state").await.status(), 401);
+    assert!(
+        f.db.query_one(
+            "SELECT remote_contest_id FROM contests WHERE id='contest'",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, Option<String>>(0)
+        .is_none()
+    );
+    f.admin.login().await;
+    assert_eq!(f.admin.get("state").await.status(), 200);
+    f.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires WCCS_TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn password_replay_checks_owner_and_releases_database_while_waiting() {
+    let mut f = Fixture::new().await;
+    let input = operator_write("other", "other-admin", "admin", Value::Null);
+    expect_ok(f.admin.post("operators", &input).await).await;
+    let other = f
+        .admin
+        .identity("other-admin", "synthetic-operator-password")
+        .await;
+    let slots = f
+        .app
+        .password_slots
+        .clone()
+        .acquire_many_owned(2)
+        .await
+        .unwrap();
+    let denied = tokio::time::timeout(Duration::from_secs(3), other.post("operators", &input))
+        .await
+        .expect("ownership must be checked before acquiring a password slot");
+    assert_eq!(denied.status(), 403);
+    let writer_pid = backend(&f.app.db.lock().await.unwrap()).await;
+    let blocker = f.db.transaction().await.unwrap();
+    blocker
+        .query_one(
+            "SELECT version FROM configuration_head WHERE id=1 FOR UPDATE",
+            &[],
+        )
+        .await
+        .unwrap();
+    let old = f.admin.clone();
+    let replay = tokio::spawn(async move { old.post("operators", &input).await });
+    wait_for_fence(&blocker, writer_pid).await;
+    blocker.commit().await.unwrap();
+    let available = tokio::time::timeout(Duration::from_secs(3), other.get("session"))
+        .await
+        .expect("an authorized password replay must release the database while waiting");
+    assert_eq!(available.status(), 200);
+    expect_ok(f.admin.post("logout", &json!({})).await).await;
+    drop(slots);
+    assert_eq!(replay.await.unwrap().status(), 401);
+    f.shutdown().await;
 }
 
 async fn wait_for_recovery(admin: &Harness) {

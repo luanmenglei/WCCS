@@ -630,6 +630,10 @@ pub async fn review(
         return Ok(Json(response));
     }
     let version: i64 = tx.query_opt("UPDATE devices SET excluded=$1,needs_review=false,address_version=address_version+CASE WHEN excluded<>$1 OR needs_review THEN 1 ELSE 0 END WHERE id=$2 AND address_version=$3 RETURNING address_version", &[&input.exclude,&input.device_id,&input.base_version]).await?.ok_or_else(|| ApiError::conflict("设备地址已变化，请重新加载后核对"))?.get(0);
+    if input.exclude {
+        crate::distribution::expire_device_jobs(&tx, &input.device_id).await?;
+        crate::waiting::cancel_device(&tx, &input.device_id).await?;
+    }
     let response = management::remember(
         &tx,
         &app,

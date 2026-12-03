@@ -26,6 +26,7 @@ mod recovery;
 mod roster;
 mod routes;
 mod seating;
+mod upload;
 mod waiting;
 
 pub use app::{App, AppState, Config, connect, listen_address};

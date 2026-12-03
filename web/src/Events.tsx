@@ -82,6 +82,7 @@ const categories: Record<string, string> = {
 const outcomes: Record<string, string> = {
   warning: "设备变化告警",
   succeeded: "成功",
+  published: "已发布",
   failed: "执行失败",
   accepted: "设备已接收",
   executing: "执行中",
@@ -91,6 +92,26 @@ const outcomes: Record<string, string> = {
   recorded: "已记录",
   unknown: "未知",
 };
+
+function outcomeLabel(event: Event) {
+  if (
+    event.source === "distribution" &&
+    event.detail &&
+    typeof event.detail === "object"
+  ) {
+    if (
+      "detail" in event.detail &&
+      event.detail.detail === "publication_unconfirmed"
+    )
+      return "发布结果待确认";
+    if (
+      "previous_detail" in event.detail &&
+      event.detail.previous_detail === "publication_unconfirmed"
+    )
+      return event.outcome === "published" ? "补报确认已发布" : "补报确认失败";
+  }
+  return outcomes[event.outcome] ?? event.outcome;
+}
 
 export function Events({
   csrf,
@@ -335,7 +356,7 @@ export function Events({
                   {item.target ?? "未知"}
                   <small>{scopeLabel(item)}</small>
                 </td>
-                <td>{outcomes[item.outcome] ?? item.outcome}</td>
+                <td>{outcomeLabel(item)}</td>
                 <td>
                   <button onClick={() => void inspect(item.id)}>
                     查看事件
@@ -384,7 +405,7 @@ export function Events({
             <dt>版本</dt>
             <dd>{detail.version ?? "未知"}</dd>
             <dt>结果</dt>
-            <dd>{outcomes[detail.outcome] ?? detail.outcome}</dd>
+            <dd>{outcomeLabel(detail)}</dd>
           </dl>
           <div className="actions">
             {detail.request_id && (

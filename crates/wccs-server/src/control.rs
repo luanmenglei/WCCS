@@ -207,7 +207,7 @@ async fn exchange(
     }
     if first {
         // Every control grant belongs to the connection observed during preview.
-        tx.execute("UPDATE waiting_commands SET stage='cancelled',updated_at=$2 WHERE device_id=$1 AND stage NOT IN ('cancelled','expired','failed')", &[&id,&now()]).await?;
+        crate::waiting::cancel_device(&tx, id).await?;
         tx.execute("UPDATE maintenance_jobs SET cancel_requested=true,stage=CASE WHEN delivered THEN stage ELSE 'cancelled' END WHERE device_id=$1 AND stage IN ('queued','accepted','executing')", &[&id]).await?;
         tx.execute("INSERT INTO control_devices
             VALUES($1,$2,$3,$4,$5,$6,$7,true,$8,$9)

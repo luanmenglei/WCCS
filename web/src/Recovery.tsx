@@ -44,6 +44,10 @@ const jobSchema = z.object({
   stage: z.string(),
   expired: z.boolean(),
   archive_verified: z.boolean(),
+  archive_binding: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .nullish(),
   reboot_observed: z.boolean(),
   reboot_requested_at: z.number().nullable(),
   reboot_observed_at: z.number().nullable(),
@@ -92,13 +96,31 @@ const details: Record<string, string> = {
   archive_skipped: "已记录跳过归档",
   cleanup_complete: "批准范围已清理",
   reboot_requested: "已请求重启，等待重新上线",
+  recovery_root_changed: "工作目录已更换，请重新检查文件与卷",
+  recovery_inspection_required:
+    "客户端缺少对应的目录检查记录，请重新检查文件与卷",
+  recovery_root_identity_unavailable:
+    "无法读取目录标识，请核对目标卷和文件系统",
+  recovery_client_upgrade_required: "请升级此设备的客户端，再重新检查文件与卷",
   recovery_started: "正在检查并执行",
+  recovery_protected_path:
+    "目标与系统、程序安装或设备身份目录重叠，请核对客户端比赛工作目录",
+  recovery_workspace_mismatch:
+    "目标与客户端配置的比赛工作目录不一致，请核对后重新检查",
+  recovery_system_volume_rejected: "整卷恢复需要实际的非系统 D 盘卷根目录",
   recovery_volume_not_provisioned: "请现场核对 D 盘，并在客户端设置部署卷身份",
   recovery_volume_policy_invalid: "请核对客户端部署卷配置格式",
   recovery_volume_identity_mismatch: "设备或 D 盘身份与部署配置不一致",
   recovery_target_changed: "文件或卷发生变化，请重新检查",
+  recovery_filename_invalid: "文件名不适用于 Windows 归档，请核对后重新检查",
+  recovery_manifest_invalid: "文件清单无效，请核对路径冲突和本次范围",
+  recovery_predecessor_invalid:
+    "前一步的成功回执与任务不符，请重新检查文件与卷",
+  recovery_snapshot_invalid: "历史清单无效，请从检查步骤重新开始",
   recovery_authorization_ended: "连接或授权结束，请重新检查",
   target_reparse_point: "范围内存在链接或挂载点，请现场核对",
+  target_link_count_invalid:
+    "文件的硬链接数异常，请核对归档和清理范围后重新检查",
   recovery_capacity_exceeded:
     "超出本次文件数量或归档容量上限，请调整配置后重新检查",
   restore_teaching_required: "请先恢复教学并核对策略已撤回",
@@ -736,7 +758,7 @@ export function Recovery({
                 )}
               {job.archive_verified && (
                 <a
-                  href={`/api/recovery/archives/${encodeURIComponent(job.job_id)}`}
+                  href={`/api/recovery/archives/${encodeURIComponent(job.job_id)}${job.archive_binding ? `?binding=${job.archive_binding}` : ""}`}
                 >
                   下载归档 ZIP 与清单
                 </a>

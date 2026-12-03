@@ -70,17 +70,18 @@ pub async fn register(
         )
         .await?
     {
-        let status: String = row.get(0);
-        let status = if status == "pending" && row.get::<_, i64>(1) <= now() {
-            "expired"
-        } else {
-            &status
-        };
-        tx.execute(
-            "UPDATE image_applications SET bootstrap_status=$2,observed_ip=$3 WHERE id=$1",
-            &[&application, &input.bootstrap_status, &observed],
-        )
-        .await?;
+        let mut status: &str = row.get(0);
+        // Keep the evidence used for a completed review, including after key rotation.
+        if status == "pending" {
+            tx.execute(
+                "UPDATE image_applications SET bootstrap_status=$2,observed_ip=$3 WHERE id=$1",
+                &[&application, &input.bootstrap_status, &observed],
+            )
+            .await?;
+            if row.get::<_, i64>(1) <= now() {
+                status = "expired";
+            }
+        }
         tx.commit().await?;
         return Ok(Json(
             json!({"device_id":key,"status":status,"application_id":application}),
@@ -249,7 +250,7 @@ pub async fn action(
                 "enabled"
             };
             tx.execute("UPDATE jobs SET cancelled_at=$2,cancellation_reason='image_reauthorized' WHERE device_id=$1 AND result IS NULL AND cancelled_at IS NULL", &[&device,&now()]).await?;
-            tx.execute("UPDATE waiting_commands SET stage='cancelled',updated_at=$2 WHERE device_id=$1 AND stage NOT IN ('failed','cancelled','expired')", &[&device,&now()]).await?;
+            crate::waiting::cancel_device(&tx, &device).await?;
             tx.execute("UPDATE maintenance_jobs SET cancel_requested=true,updated_at=$2 WHERE device_id=$1 AND stage NOT IN ('succeeded','failed','cancelled','interrupted')", &[&device,&now()]).await?;
             tx.execute(
                 "UPDATE control_devices SET connected=false WHERE device_id=$1",

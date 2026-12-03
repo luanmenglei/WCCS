@@ -179,6 +179,20 @@ pub(crate) async fn previous(
     operation: &str,
     payload: &Value,
 ) -> ApiResult<Option<Value>> {
+    let Some((stored, response)) = request_for_replay(tx, id, operation).await? else {
+        return Ok(None);
+    };
+    if stored != *payload {
+        return Err(ApiError::conflict("请求编号已用于不同内容"));
+    }
+    Ok(Some(response))
+}
+
+pub(crate) async fn request_for_replay(
+    tx: &Transaction<'_>,
+    id: &str,
+    operation: &str,
+) -> ApiResult<Option<(Value, Value)>> {
     if !valid_id(id) {
         return Err(ApiError::bad("请求编号无效"));
     }
@@ -203,10 +217,10 @@ pub(crate) async fn previous(
                 "请求编号属于其他身份或历史管理员，请核对事件结果",
             ));
         }
-        if row.get::<_, String>(0) != operation || row.get::<_, Value>(1) != *payload {
+        if row.get::<_, String>(0) != operation {
             return Err(ApiError::conflict("请求编号已用于不同内容"));
         }
-        return Ok(Some(row.get(2)));
+        return Ok(Some((row.get(1), row.get(2))));
     }
     Ok(None)
 }

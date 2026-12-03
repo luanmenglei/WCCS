@@ -1,3 +1,4 @@
+import { sha256 } from "./sha256";
 import { ArtifactPicker } from "./ArtifactPicker";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
@@ -53,7 +54,9 @@ const labels: Record<string, string> = {
   chunks_verified: "已校验分块",
   awaiting_publication: "等待发布时间",
   file_published: "文件已发布",
-  transfer_failed: "本地文件操作失败，请核对空间与权限",
+  transfer_failed: "传输失败，请核对源资料、目标目录权限和剩余空间",
+  manifest_invalid: "历史资料清单无效，请重新上传资料",
+  progress_invalid: "任务限速或已保存的进度无效，请核对后补发",
   target_changed: "发布目标已变化",
   target_reparse_point: "目录或文件存在重解析点",
   file_conflict: "已存在同名且内容不同的文件",
@@ -62,12 +65,6 @@ const labels: Record<string, string> = {
   authorization_changed: "设备身份或操作员授权已变化",
 };
 const chunkSize = 256 * 1024;
-async function sha256(bytes: ArrayBuffer) {
-  return Array.from(
-    new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
-    (byte) => byte.toString(16).padStart(2, "0"),
-  ).join("");
-}
 
 export function Distribution({
   snapshot,
@@ -176,17 +173,22 @@ export function Distribution({
         .object({ uploaded: z.array(z.number()) })
         .parse(await api("distribution/artifacts", manifest, csrf));
       const uploaded = new Set(created.uploaded);
+      let ready = hashes.every((_, index) => uploaded.has(index));
       for (let index = 0; index < hashes.length; index++) {
         if (!active.current || uploadCancelled.current)
           throw new Error("上传已暂停，再次选择同一文件可续传。");
-        if (!uploaded.has(index))
-          await api(
+        if (!uploaded.has(index)) {
+          const receipt = await api(
             `distribution/artifacts/${id}/${index}`,
             file.slice(index * chunkSize, (index + 1) * chunkSize),
             csrf,
           );
+          ready = z.object({ ready: z.boolean() }).parse(receipt).ready;
+        }
         setUploadStatus(`已上传 ${index + 1} / ${hashes.length} 块`);
       }
+      if (!ready)
+        throw new Error("服务器仍有未通过校验的分块，请再次选择同一文件补传。");
       setArtifactId(id);
       setPreview(null);
       setUploadStatus("文件上传和摘要校验完成，可以选择设备分发。");

@@ -85,7 +85,8 @@ async fn query(
     let rows = tx
         .query(
             "SELECT id,source,source_id,category,occurred_at,actor_id,actor_name,operation,target,device_ids,room_ids,contest_id,request_id,version,outcome,legacy,
-                CASE WHEN $17::bigint IS NULL THEN '{}'::jsonb WHEN operation='maintenance_result' THEN detail - 'recovery' WHEN operation='maintenance_commit' THEN jsonb_build_object('request_id',request_id) ELSE detail END AS detail,
+                CASE WHEN $17::bigint IS NULL AND source='distribution' THEN jsonb_strip_nulls(jsonb_build_object('detail',detail->'detail','previous_detail',detail->'previous_detail'))
+                     WHEN $17::bigint IS NULL THEN '{}'::jsonb WHEN operation='maintenance_result' THEN detail - 'recovery' WHEN operation='maintenance_commit' THEN jsonb_build_object('request_id',request_id) ELSE detail END AS detail,
                 (SELECT jsonb_build_object('version',a.version,'status',a.status,'note',a.note,'actor_id',a.actor_id,'updated_at',a.updated_at) FROM event_actions a WHERE a.event_id=events.id) AS handling FROM events WHERE id<=$1 AND (occurred_at,id)<($2,$3)
         AND ($4 OR (cardinality(room_ids)>0 AND room_ids<@$5))
         AND ($6 OR operation<>'operator_save')

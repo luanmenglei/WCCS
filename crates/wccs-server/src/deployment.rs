@@ -1,4 +1,5 @@
 //! Inspect a restored deployment without running startup migrations or contest workers.
+mod web_release;
 use crate::{App, Config, app::validate_config, database::Database, migrations::SCHEMA_VERSION};
 use axum::{Json, extract::State, http::StatusCode};
 use serde_json::{Value, json};
@@ -64,11 +65,7 @@ async fn database_status(db: &Database) -> Result<(i32, bool), &'static str> {
 
 pub async fn check_standby(config: &Config) -> Result<Value, Box<dyn std::error::Error>> {
     validate_config(config)?;
-    let index =
-        std::fs::File::open(Path::new(&config.static_dir).join("index.html"))?.metadata()?;
-    if !index.is_file() || index.len() == 0 {
-        return Err("管理台入口 index.html 不可用".into());
-    }
+    let (manifest_sha256, file_count) = web_release::verify(Path::new(&config.static_dir))?;
     let db = Database::new(&config.database_url)?;
     let (schema, read_only) = database_status(&db).await?;
     if !(1..=SCHEMA_VERSION).contains(&schema) {
@@ -76,7 +73,8 @@ pub async fn check_standby(config: &Config) -> Result<Value, Box<dyn std::error:
     }
     Ok(
         json!({"origin":config.origin, "database_schema":schema, "target_schema":SCHEMA_VERSION,
-        "migration_required":schema != SCHEMA_VERSION, "database_read_only":read_only}),
+        "migration_required":schema != SCHEMA_VERSION, "database_read_only":read_only,
+        "web_manifest_sha256":manifest_sha256, "web_file_count":file_count}),
     )
 }
 

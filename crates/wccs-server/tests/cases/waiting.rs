@@ -759,6 +759,28 @@ async fn login_preview_connection_fencing_and_completion() {
     );
     let mut publish = json!({"request_id":token(),"base_version":0,"tools":[{"id":"compiler","name":"Synthetic compiler","kind":"executable","path":"C:/Synthetic/compiler.exe"}],"targets":["a"]});
     expect_ok(admin.post("configuration", &publish).await).await;
+    let ready = observation["actual"]["account"].clone();
+    observation["actual"]["account"]["detail"] = json!("native_adapter_unavailable");
+    observation["actual"]["account"]["recovery_ready"] = json!(false);
+    observation["actual"]["account"]["desktop_confirmed"] = json!(false);
+    poll(&mut replacement, &observation).await.unwrap();
+    let unavailable = preview(&operator, &mut input).await;
+    assert_eq!(unavailable["targets"][0]["status"], "login_unavailable");
+    assert_eq!(
+        unavailable["targets"][0]["account"]["teaching_enabled"],
+        true
+    );
+    let stale = input.clone();
+    input["action"] = json!("restore_teaching");
+    assert_eq!(
+        preview(&operator, &mut input).await["targets"][0]["status"],
+        "ready"
+    );
+    observation["actual"]["account"] = ready;
+    let reply = poll(&mut replacement, &observation).await.unwrap();
+    assert_ne!(reply["command"]["action"], "prepare_login");
+    assert_eq!(operator.post("waiting/commit", &stale).await.status(), 409);
+    input["action"] = json!("prepare_login");
     let planned = preview(&operator, &mut input).await;
     assert_eq!(planned["tool_paths"], json!(["C:/Synthetic/compiler.exe"]));
     assert_eq!(planned["targets"][0]["status"], "ready");

@@ -44,6 +44,12 @@ impl Write {
         ["start", "resume"].contains(&self.action.as_str())
     }
 
+    fn requires_start_hold(&self, planned: &Value, results: &Value) -> bool {
+        self.action == "start"
+            && planned["remote"]["phase"] == "scheduled"
+            && results["armed"] != true
+    }
+
     fn endpoint(&self) -> String {
         format!("contests/{}/wccs-control", self.remote_contest_id)
     }
@@ -81,7 +87,7 @@ async fn desktop_plan(tx: &Transaction<'_>, app: &App, input: &Write) -> ApiResu
     };
     let rows = tx
         .query(
-            "SELECT manifest FROM distribution_artifacts WHERE id=ANY($1) AND ready ORDER BY id",
+            "SELECT id,manifest FROM distribution_artifacts WHERE id=ANY($1) AND ready ORDER BY id",
             &[&selected.artifact_ids],
         )
         .await?;
@@ -89,8 +95,8 @@ async fn desktop_plan(tx: &Transaction<'_>, app: &App, input: &Write) -> ApiResu
         return Err(ApiError::bad("桌面资料重复或尚未上传完成"));
     }
     for row in rows {
-        let manifest: wccs_protocol::distribution::Manifest =
-            serde_json::from_value(row.get(0)).map_err(|_| ApiError::internal())?;
+        let manifest = crate::distribution::stored_manifest(&row, row.get("id"))
+            .ok_or_else(|| ApiError::conflict("历史桌面资料清单无效，请重新上传资料"))?;
         files.materials.push(DesktopMaterial {
             id: manifest.id,
             name: manifest.name,
@@ -138,13 +144,22 @@ async fn desktop_plan(tx: &Transaction<'_>, app: &App, input: &Write) -> ApiResu
     Ok(plan)
 }
 
-fn remote_snapshot(value: &Value) -> ApiResult<Value> {
+fn remote_snapshot(value: &Value, contest_id: &str) -> ApiResult<Value> {
     if value["extension_version"] != 1
-        || value["revision"].as_i64().is_none()
-        || value["snapshot_hash"]
-            .as_str()
-            .is_none_or(|hash| hash.len() != 64)
-        || value["phase"].as_str().is_none()
+        || value["contest_id"] != contest_id
+        || value["revision"]
+            .as_i64()
+            .is_none_or(|revision| revision < 0)
+        || value["snapshot_hash"].as_str().is_none_or(|hash| {
+            hash.len() != 64
+                || !hash
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+        || !matches!(
+            value["phase"].as_str(),
+            Some("scheduled" | "running" | "paused" | "ended")
+        )
     {
         return Err(ApiError::conflict("DOMjudge 暂停扩展尚未就绪"));
     }
@@ -188,15 +203,20 @@ async fn plan(app: &App, session: &auth::Session, input: &Write) -> ApiResult<Va
         .get(&input.endpoint())
         .await
         .map_err(|reason| ApiError::new(502, &reason))?;
-    if input.action == "start"
-        && input.execute_at > now()
-        && (state["hold_restore_supported"] != true || state["hold_receipt_supported"] != true)
-    {
-        return Err(ApiError::conflict(
-            "定时开赛需要支持预置回执查询和原设置恢复的 DOMjudge 扩展，请先升级评测端",
-        ));
+    let remote = remote_snapshot(&state, &input.remote_contest_id)?;
+    if input.action == "start" && state["phase"] == "scheduled" {
+        if state["hold_restore_supported"] != true || state["hold_receipt_supported"] != true {
+            return Err(ApiError::conflict(
+                "开赛前需要保存原设置并查询预置回执，请先升级 DOMjudge 扩展",
+            ));
+        }
+        if !state["held_settings"].is_null() {
+            return Err(ApiError::conflict("评测端已有开赛预置，请核对原任务"));
+        }
     }
-    let remote = remote_snapshot(&state)?;
+    if input.action == "start" && state["phase"] == "running" && input.execute_at > now() {
+        return Err(ApiError::conflict("DOMjudge 已开赛，请选择立即核对桌面"));
+    }
     if !phase_allows(&input.action, remote["phase"].as_str().unwrap_or("")) {
         return Err(ApiError::conflict(
             "DOMjudge 当前阶段不支持所选操作，请重新核对",
@@ -373,6 +393,12 @@ pub async fn cancel(
         release.request_id = digest(&format!("release_start:{}", release.request_id));
         release.action = "release_start".into();
         let mut planned: Value = row.get("plan");
+        if armed
+            && results["held_settings"].is_null()
+            && results["remote"]["held_settings"].is_object()
+        {
+            results["held_settings"] = results["remote"]["held_settings"].clone();
+        }
         // Disable scheduled dispatch durably before contacting the remote service.
         // A lost reply is retried with the same remote idempotency key.
         if !pending {
@@ -391,12 +417,13 @@ pub async fn cancel(
                 ))
                 .await
                 .map_err(|_| ApiError::conflict("尚未取得本次预置回执，请核对评测端并重试"))?;
-            if receipt["contest_id"] != release.remote_contest_id
-                || !receipt["held_settings"].is_object()
-            {
-                return Err(ApiError::conflict("评测端缺少本次预置设置，请裁判核对"));
-            }
-            planned["remote"] = remote_snapshot(&receipt)?;
+            planned["remote"] = checked_receipt(
+                &receipt,
+                &release.remote_contest_id,
+                "hold_start",
+                &planned["remote"],
+            )?;
+            results["held_settings"] = receipt["held_settings"].clone();
         }
         remote_action(&app, &release, &planned, &mut results).await.map_err(|error| {
             if error.message == "remote_http_409" {
@@ -504,6 +531,47 @@ async fn checked_desktop(
     Ok((actor, current))
 }
 
+fn checked_receipt(
+    response: &Value,
+    contest_id: &str,
+    action: &str,
+    previous: &Value,
+) -> ApiResult<Value> {
+    let snapshot = remote_snapshot(response, contest_id)?;
+    let expected_revision = previous["revision"]
+        .as_i64()
+        .and_then(|revision| revision.checked_add(1));
+    let valid_state = match action {
+        "hold_start" => {
+            response["phase"] == "scheduled"
+                && response["start_enabled"] == false
+                && response["allow_submit"] == false
+                && response["held_settings"]["start_enabled"].is_boolean()
+                && response["held_settings"]["allow_submit"].is_boolean()
+        }
+        "release_start" => {
+            response.get("held_settings").is_some_and(Value::is_null)
+                && response["start_enabled"].is_boolean()
+                && response["allow_submit"].is_boolean()
+        }
+        "start" if previous["phase"] == "scheduled" => {
+            response["phase"] == "running"
+                && response["start_enabled"] == true
+                && response["allow_submit"] == true
+        }
+        "start" | "resume" => response["phase"] == "running",
+        "pause" => response["phase"] == "paused" && response["allow_submit"] == false,
+        "end" => response["phase"] == "ended",
+        _ => false,
+    };
+    if expected_revision != snapshot["revision"].as_i64() || !valid_state {
+        return Err(ApiError::conflict(
+            "DOMjudge 回执与本次操作不符，请核对评测端",
+        ));
+    }
+    Ok(snapshot)
+}
+
 async fn remote_action(
     app: &App,
     input: &Write,
@@ -518,7 +586,22 @@ async fn remote_action(
         .request(Method::POST, &input.endpoint(), Some(body))
         .await
         .map_err(|reason| ApiError::new(502, &reason))?;
-    remote_snapshot(&response)?;
+    checked_receipt(
+        &response,
+        &input.remote_contest_id,
+        &input.action,
+        &planned["remote"],
+    )?;
+    if input.action == "release_start"
+        && results["held_settings"].is_object()
+        && ["start_enabled", "allow_submit"]
+            .iter()
+            .any(|key| response[*key] != results["held_settings"][*key])
+    {
+        return Err(ApiError::conflict(
+            "DOMjudge 回执中的设置与预置前不符，请核对评测端",
+        ));
+    }
     results["remote"] = response;
     Ok(())
 }
@@ -551,7 +634,7 @@ async fn execute(
             .get(&input.endpoint())
             .await
             .map_err(|reason| ApiError::new(502, &reason))?;
-        if remote_snapshot(&state)? != planned["remote"]
+        if remote_snapshot(&state, &input.remote_contest_id)? != planned["remote"]
             || !phase_allows(&input.action, state["phase"].as_str().unwrap_or(""))
         {
             return Err(ApiError::conflict("remote_changed_review_required"));
@@ -615,22 +698,17 @@ async fn execute(
 }
 
 async fn work(app: &App) -> ApiResult<()> {
-    let row = app.db.lock().await?.query_opt("UPDATE contest_control_jobs SET stage='running',updated_at=$1 WHERE id=(SELECT id FROM contest_control_jobs WHERE stage='scheduled' AND (execute_at<=$1 OR (payload->>'action'='start' AND NOT results ? 'armed')) ORDER BY execute_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,payload,plan,actor_id,actor_version,results,execute_at",&[&now()]).await?;
+    let row = app.db.lock().await?.query_opt("UPDATE contest_control_jobs SET stage='running',updated_at=$1 WHERE id=(SELECT id FROM contest_control_jobs WHERE stage='scheduled' AND (execute_at<=$1 OR (payload->>'action'='start' AND plan#>>'{remote,phase}'='scheduled' AND NOT results ? 'armed')) ORDER BY execute_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,payload,plan,actor_id,actor_version,results,execute_at",&[&now()]).await?;
     let Some(row) = row else {
         return Ok(());
     };
     let id: String = row.get("id");
     let input: Write =
         serde_json::from_value(row.get("payload")).map_err(|_| ApiError::internal())?;
-    let session = auth::Session {
-        operator_id: row.get("actor_id"),
-        version: row.get("actor_version"),
-        csrf: String::new(),
-        expires: i64::MAX,
-    };
+    let session = auth::Session::scheduled(row.get("actor_id"), row.get("actor_version"));
     let mut planned: Value = row.get("plan");
     let mut results: Value = row.get("results");
-    let arming = input.action == "start" && input.execute_at > now() && results["armed"] != true;
+    let arming = input.requires_start_hold(&planned, &results);
     let result = if arming {
         arm_start(app, &input, &mut planned, &session, &mut results).await
     } else {
@@ -684,7 +762,8 @@ async fn arm_start(
     hold.request_id = format!("{}-arm", input.request_id);
     hold.action = "hold_start".into();
     remote_action(app, &hold, planned, results).await?;
-    planned["remote"] = remote_snapshot(&results["remote"])?;
+    planned["remote"] = remote_snapshot(&results["remote"], &input.remote_contest_id)?;
+    results["held_settings"] = results["remote"]["held_settings"].clone();
     results["armed"] = json!(true);
     results["arm_pending"] = json!(false);
     Ok(())
@@ -718,11 +797,67 @@ mod tests {
 
     #[test]
     fn remote_revision_requires_the_installed_extension() {
-        assert!(remote_snapshot(&Value::Null).is_err());
-        let value = json!({"extension_version":1,"revision":3,"snapshot_hash":"a".repeat(64),"phase":"paused","server_time":123});
+        assert!(remote_snapshot(&Value::Null, "demo").is_err());
+        let value = json!({"extension_version":1,"contest_id":"demo","revision":3,"snapshot_hash":"a".repeat(64),"phase":"paused","server_time":123});
         assert_eq!(
-            remote_snapshot(&value).unwrap(),
+            remote_snapshot(&value, "demo").unwrap(),
             json!({"revision":3,"snapshot_hash":"a".repeat(64),"phase":"paused"})
         );
+    }
+    #[test]
+    fn scheduled_judge_requires_one_hold_for_immediate_and_timed_starts() {
+        let mut input: Write =
+            serde_json::from_value(json!({"request_id":"test", "contest_id":"local",
+            "remote_contest_id":"remote", "seat_ids":["a"], "action":"start","execute_at":0,
+            "duration_seconds":120}))
+            .unwrap();
+        let scheduled = json!({"remote":{"phase":"scheduled"}});
+        for when in [0, 1, i64::MAX] {
+            input.execute_at = when;
+            assert!(input.requires_start_hold(&scheduled, &json!({})));
+            assert!(!input.requires_start_hold(&scheduled, &json!({"armed":true})));
+            assert!(!input.requires_start_hold(&json!({"remote":{"phase":"running"}}), &json!({})));
+        }
+        input.action = "resume".into();
+        assert!(!input.requires_start_hold(&scheduled, &json!({})));
+    }
+
+    #[test]
+    fn scheduled_start_requires_confirmed_clock_and_submissions() {
+        let mut response = json!({"extension_version":1,"contest_id":"demo","revision":1,
+            "phase":"running","snapshot_hash":"0".repeat(64),"start_enabled":true,"allow_submit":true});
+        let previous = json!({"phase":"scheduled","revision":0});
+        assert!(checked_receipt(&response, "demo", "start", &previous).is_ok());
+        response["allow_submit"] = json!(false);
+        assert!(checked_receipt(&response, "demo", "start", &previous).is_err());
+        let already_running = json!({"phase":"running","revision":0});
+        assert!(checked_receipt(&response, "demo", "start", &already_running).is_ok());
+        response["allow_submit"] = json!(true);
+        response["start_enabled"] = json!(false);
+        assert!(checked_receipt(&response, "demo", "start", &previous).is_err());
+    }
+
+    #[test]
+    fn hold_receipt_confirms_contest_revision_and_both_switches() {
+        let previous = json!({"revision":2});
+        let receipt = json!({"extension_version":1, "contest_id":"demo", "revision":3,
+            "snapshot_hash":"a".repeat(64), "phase":"scheduled", "start_enabled":false,
+            "allow_submit":false, "held_settings":{"start_enabled":false,"allow_submit":true}});
+        let check = |value: &Value| checked_receipt(value, "demo", "hold_start", &previous);
+        assert!(check(&receipt).is_ok());
+        for (key, value) in [
+            ("contest_id", json!("other")),
+            ("revision", json!(2)),
+            ("revision", json!(4)),
+            ("phase", json!("running")),
+            ("start_enabled", json!(true)),
+            ("allow_submit", json!(true)),
+            ("held_settings", json!({"start_enabled":true})),
+            ("snapshot_hash", json!("x".repeat(64))),
+        ] {
+            let mut changed = receipt.clone();
+            changed[key] = value;
+            assert!(check(&changed).is_err(), "{key}");
+        }
     }
 }

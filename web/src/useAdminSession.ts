@@ -1,5 +1,6 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import { ZodError } from "zod";
+import { sha256 } from "./sha256";
 import { api, ApiError, advanceSession } from "./api";
 import {
   sessionSchema,
@@ -134,16 +135,24 @@ export function useAdminSession(onSessionChange: (signedIn: boolean) => void) {
     setError("");
     setNotice("");
     setReceipt("");
-    const key = JSON.stringify([path, body]);
-    const requestId =
-      typeof body.request_id === "string"
-        ? body.request_id
-        : (requestIds.current.get(key) ?? crypto.randomUUID());
-    requestIds.current.set(key, requestId);
+    let requestId: string | undefined;
     try {
+      let key: string | undefined;
+      if (typeof body.request_id === "string") {
+        requestId = body.request_id;
+      } else {
+        const bytes = new TextEncoder().encode(
+          JSON.stringify([session.csrf, path, body]),
+        );
+        key = await sha256(bytes.buffer);
+        if (epoch !== sessionEpoch.current)
+          throw new ApiError("旧会话请求已失效", 0);
+        requestId = requestIds.current.get(key) ?? crypto.randomUUID();
+        requestIds.current.set(key, requestId);
+      }
       await api(path, { ...body, request_id: requestId }, session.csrf);
       if (epoch !== sessionEpoch.current) return;
-      requestIds.current.delete(key);
+      if (key !== undefined) requestIds.current.delete(key);
       setReceipt(requestId);
       setNotice(success);
       try {
@@ -159,6 +168,7 @@ export function useAdminSession(onSessionChange: (signedIn: boolean) => void) {
     } catch (error) {
       if (epoch === sessionEpoch.current) {
         if (
+          requestId !== undefined &&
           error instanceof ApiError &&
           (error.status === 0 || error.status >= 500)
         ) {

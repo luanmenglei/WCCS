@@ -184,7 +184,7 @@ export function DeviceAddressReview(props: {
                       disabled={props.disabled || device.excluded}
                       onClick={() =>
                         window.confirm(
-                          `排除 ${machine}（${device.observed_ip ?? "地址未知"}）在 ${locations || "当前未匹配座位"} 的占用？不会撤销凭据或移动选手。`,
+                          `排除 ${machine}（${device.observed_ip ?? "地址未知"}）在 ${locations || "当前未匹配座位"} 的占用？当前资料分发和桌面控制授权会终止。设备凭据和选手分配保留。`,
                         ) &&
                         void props
                           .onMutate(

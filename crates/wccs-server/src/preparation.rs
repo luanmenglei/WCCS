@@ -22,7 +22,9 @@ async fn tools(
     profile: &Profile,
 ) -> ApiResult<Vec<ResolvedTool>> {
     if !profile.valid() {
-        return Err(ApiError::bad("维护路径、模板参数或脚本清单无效"));
+        return Err(ApiError::bad(
+            "维护配置无效，请核对路径、模板参数、脚本摘要及文件名冲突",
+        ));
     }
     let row=tx.query_opt("SELECT c.snapshot FROM configurations c JOIN configuration_head h ON h.version=c.version WHERE c.version=$1",&[&profile.tool_version]).await?.ok_or_else(||ApiError::conflict("工具配置版本已变化或未发布"))?;
     let config: wccs_inventory::tools::ToolConfiguration =

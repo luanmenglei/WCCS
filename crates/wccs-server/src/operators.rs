@@ -81,6 +81,27 @@ fn validate(input: &Write) -> ApiResult<()> {
     Ok(())
 }
 
+async fn hash_password(app: &App, password: String) -> ApiResult<String> {
+    let permit = app
+        .password_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let random = token();
+        let salt =
+            SaltString::encode_b64(&random.as_bytes()[..32]).map_err(|_| ApiError::internal())?;
+        Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map(|hash| hash.to_string())
+            .map_err(|_| ApiError::internal())
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
+}
+
 pub async fn save(
     State(app): State<App>,
     headers: HeaderMap,
@@ -94,80 +115,52 @@ pub async fn save(
     if input.base_version == 0 {
         input.username = input.username.trim().to_owned();
     }
+    let password = input.password.take();
     let mut payload = serde_json::to_value(&input).unwrap();
     payload.as_object_mut().unwrap().remove("password");
-
-    // Hash outside the database fence. The final transaction rechecks the session.
-    let previous_payload = {
-        let mut db = app.db.lock().await?;
+    let mut password_hash: Option<String> = None;
+    let mut db;
+    let tx = loop {
+        db = app.db.lock().await?;
         let tx = db.transaction().await?;
         auth::authorize(&tx, &session, auth::Permission::Admin).await?;
-        tx.query_opt(
-            "SELECT payload FROM requests WHERE id=$1",
-            &[&input.request_id],
-        )
-        .await?
-        .map(|r| r.get::<_, Value>(0))
-    };
-    let password_hash = if let Some(password) = input.password.clone() {
-        if let Some(hash) = previous_payload
-            .as_ref()
-            .and_then(|p| p["password_hash"].as_str())
-        {
-            if !auth::verify(&app, password, hash.to_owned()).await? {
+        let receipt =
+            management::request_for_replay(&tx, &input.request_id, "operator_save").await?;
+        if let Some((stored, response)) = receipt {
+            let recorded_hash = stored["password_hash"].as_str();
+            payload["password_hash"] = json!(recorded_hash);
+            if stored != payload || password.is_some() != recorded_hash.is_some() {
                 return Err(ApiError::conflict("请求编号已用于不同内容"));
             }
-            Some(hash.to_owned())
-        } else {
-            let permit = app
-                .password_slots
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| ApiError::internal())?;
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    let random = token();
-                    let salt = SaltString::encode_b64(&random.as_bytes()[..32])
-                        .map_err(|_| ApiError::internal())?;
-                    Argon2::default()
-                        .hash_password(password.as_bytes(), &salt)
-                        .map(|h| h.to_string())
-                        .map_err(|_| ApiError::internal())
-                })
-                .await
-                .map_err(|_| ApiError::internal())??,
-            )
-        }
-    } else {
-        None
-    };
-    payload["password_hash"] = json!(password_hash);
-    let mut db = app.db.lock().await?;
-    let tx = db.transaction().await?;
-    auth::authorize(&tx, &session, auth::Permission::Admin).await?;
-    // Concurrent identical submissions may have independently generated salts.
-    // Compare against the committed receipt before applying ordinary replay checks.
-    if let Some(password) = input.password
-        && let Some(row) = tx
-            .query_opt(
-                "SELECT payload FROM requests WHERE id=$1",
-                &[&input.request_id],
+            if recorded_hash == password_hash.as_deref() {
+                return Ok(Json(response));
+            }
+            // A concurrent first submission can win with a different salt.
+            let recorded_hash = recorded_hash.ok_or_else(ApiError::internal)?.to_owned();
+            drop(tx);
+            drop(db);
+            if !auth::verify(
+                &app,
+                password.clone().ok_or_else(ApiError::internal)?,
+                recorded_hash.clone(),
             )
             .await?
-        && let Some(hash) = row.get::<_, Value>(0)["password_hash"].as_str()
-    {
-        if !auth::verify(&app, password, hash.to_owned()).await? {
-            return Err(ApiError::conflict("请求编号已用于不同内容"));
+            {
+                return Err(ApiError::conflict("请求编号已用于不同内容"));
+            }
+            password_hash = Some(recorded_hash);
+        } else if let Some(password) = &password
+            && password_hash.is_none()
+        {
+            drop(tx);
+            drop(db);
+            password_hash = Some(hash_password(&app, password.clone()).await?);
+        } else {
+            payload["password_hash"] = json!(password_hash);
+            break tx;
         }
-        payload["password_hash"] = json!(hash);
-    }
-    if let Some(response) =
-        management::previous(&tx, &input.request_id, "operator_save", &payload).await?
-    {
-        return Ok(Json(response));
-    }
+        // Both new writes and replay responses recheck current authorization after the hash work.
+    };
     let count: i64 = tx
         .query_one(
             "SELECT count(*) FROM rooms WHERE id=ANY($1)",
@@ -251,9 +244,6 @@ pub async fn save(
     let response = json!({"request_id":input.request_id,"version":input.base_version+1,"before":before,"operator":after,"credentials_reset":password_hash.is_some()});
     management::record(&tx, &input.request_id, "operator_save", &payload, &response).await?;
     tx.commit().await?;
-    app.sessions
-        .lock()
-        .await
-        .retain(|_, session| session.operator_id != input.id);
+    app.sessions.lock().await.revoke_operator(&input.id);
     Ok(Json(response))
 }

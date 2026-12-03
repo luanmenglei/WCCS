@@ -15,6 +15,7 @@ function New-ContestHttpClient {
     $handler.AllowAutoRedirect = $false
     $handler.UseCookies = $false
     $client = [System.Net.Http.HttpClient]::new($handler)
+    $client.MaxResponseContentBufferSize = 4MB
     $client.Timeout = [TimeSpan]::FromSeconds(20)
     return $client
 }
@@ -37,6 +38,5 @@ function Read-ContestResponse {
         throw "服务器拒绝请求，HTTP $([int]$Response.StatusCode)。请联系工作人员核对账号、比赛和网络。"
     }
     $body = $Response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-    if ($body.Length -gt 4MB) { throw '服务器返回的数据过大。' }
     return ConvertFrom-Json -InputObject $body -AsHashtable
 }

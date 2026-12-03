@@ -23,6 +23,7 @@ try {
     if ($outputPath -eq $sourcePath -or [IO.Path]::GetExtension($outputPath) -ne '.exe') {
         throw '输出路径必须使用 .exe 扩展名。'
     }
+    if ([IO.Directory]::Exists($outputPath)) { throw '输出路径指向目录，请指定可执行文件。' }
     # Reserve a unique output beside the final executable, so failure cannot publish partial code.
     $temporary = Join-Path ([IO.Path]::GetDirectoryName($outputPath)) ('.wccs-' + [Guid]::NewGuid().ToString('N') + '.exe')
     $start = [Diagnostics.ProcessStartInfo]::new($compiler)
@@ -34,7 +35,7 @@ try {
     $process = [Diagnostics.Process]::Start($start)
     try { $process.WaitForExit(); $result = $process.ExitCode } finally { $process.Dispose() }
     if ($result -ne 0) {
-        if (Test-Path -LiteralPath $outputPath) { Remove-Item -LiteralPath $outputPath -Force }
+        [IO.File]::Delete($outputPath)
         [Console]::Error.WriteLine('编译失败，旧输出已清理。')
         exit 1
     }
@@ -45,5 +46,5 @@ try {
     [Console]::Error.WriteLine($_.Exception.Message)
     exit 2
 } finally {
-    if ($temporary -and (Test-Path -LiteralPath $temporary)) { Remove-Item -LiteralPath $temporary -Force }
+    if ($temporary) { [IO.File]::Delete($temporary) }
 }

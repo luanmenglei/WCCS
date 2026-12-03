@@ -1,6 +1,7 @@
 """Build a deterministic offline archive from explicitly built client/runtime inputs."""
 
 import argparse
+from bisect import bisect_left
 import hashlib
 import json
 from pathlib import Path
@@ -94,18 +95,29 @@ def safe_files(root):
             yield path
 
 
-def write_archive(output, files, metadata):
-    """Same input bytes and metadata yield the same archive, regardless of timestamps."""
-    seen = set()
-    for name in files:
+def validate_archive_paths(names):
+    seen = {"manifest.json"}
+    for name in names:
         if not re.fullmatch(r"[A-Za-z0-9_./+ -]+", name) or name.startswith("/") or any(
             part in ("", ".", "..") for part in name.split("/")
-        ) or name.casefold() in seen or name == "manifest.json":
+        ) or name.casefold() in seen:
             raise ValueError("unsafe or duplicate archive path")
         seen.add(name.casefold())
-        for part in name.split("/"):
-            if part.endswith((".", " ")) or re.match(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)", part, re.I):
+        parts = name.casefold().split("/")
+        for part in parts:
+            if part.endswith((".", " ")) or re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", part.partition(".")[0].rstrip(" ")):
                 raise ValueError("Windows path alias")
+    ordered = sorted(seen)
+    for name in ordered:
+        prefix = name + "/"
+        index = bisect_left(ordered, prefix)
+        if index < len(ordered) and ordered[index].startswith(prefix):
+            raise ValueError("archive file also used as directory")
+
+
+def write_archive(output, files, metadata):
+    """Same input bytes and metadata yield the same archive, regardless of timestamps."""
+    validate_archive_paths(files)
     manifest = metadata | {"files": [
         {"path": name, "size": len(data), "sha256": digest(data)}
         for name, data in sorted(files.items())

@@ -14,4 +14,4 @@
 
 暂停时原生 end_time 为内部占位终点，外部系统应读取 wccs-control 的 phase 和 remaining_seconds。恢复时替换成实际时间。完整实现和测试记录见 [M3～M5 开发记录](../../docs/tasks/m3-m5-implementation.md)。
 
-2026-12-02 版本提供经 ROLE_API_WRITER 鉴权的 GET `/api/v4/contests/{contestId}/wccs-control/receipts/{requestId}`。它返回原写入事务存储的回执，并核对比赛编号。请先更新扩展、刷新缓存，确认状态接口同时返回 `hold_restore_supported` 与 `hold_receipt_supported`，再启用新版 WCCS 的定时开赛流程。若预置请求的应答丢失，这个入口供 WCCS 读取原版本后申请恢复。
+2026-12-02 版本提供经 ROLE_API_WRITER 鉴权的 GET `/api/v4/contests/{contestId}/wccs-control/receipts/{requestId}`。它返回原写入事务存储的回执，并核对比赛编号。请先更新扩展、刷新缓存，确认状态接口同时返回 `hold_restore_supported` 与 `hold_receipt_supported`，再启用新版 WCCS 对待开始比赛的立即开赛和定时开赛流程。若预置请求的应答丢失，这个入口供 WCCS 读取原版本后申请恢复。

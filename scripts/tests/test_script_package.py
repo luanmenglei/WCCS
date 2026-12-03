@@ -1,6 +1,8 @@
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -33,3 +35,28 @@ class ScriptPackageTests(unittest.TestCase):
             Path(root, "large.ps1").write_bytes(b"a" * (128 * 1024 + 1))
             with self.assertRaises(ValueError):
                 self.build(root)
+
+    def test_rejects_linked_source_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            source = base / "source"
+            source.mkdir()
+            (source / "file.ps1").write_text("fixture", encoding="utf-8")
+            link = base / "linked"
+            if os.name == "nt":
+                subprocess.run(["pwsh", "-NoProfile", "-Command",
+                                "New-Item -ItemType Junction -Path $env:WCCS_LINK -Target $env:WCCS_SOURCE | Out-Null"],
+                               check=True, env=os.environ | {"WCCS_LINK": str(link), "WCCS_SOURCE": str(source)})
+            else:
+                link.symlink_to(source, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "Reparse"):
+                self.build(link)
+
+    def test_generated_manifest_and_package_directory_names(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "Manifest.JSON").mkdir()
+            Path(root, "Manifest.JSON", "readme.txt").write_text("fixture")
+            with self.assertRaisesRegex(ValueError, "also used as a directory"):
+                self.build(root)
+            with self.assertRaisesRegex(ValueError, "Windows directories"):
+                package.build(root, "contest", "Nul", "cfg", "runtime", "1", "source", "MIT")

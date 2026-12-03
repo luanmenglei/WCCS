@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 $bundle = $PSScriptRoot
 $source = Join-Path $bundle 'image'
 . (Join-Path $source 'package/scripts/image-common.ps1')
-Assert-ImageSealed $source
+Assert-ImageSealed $source -ForOfflineMaintenance:($Action -in @('Diagnose', 'Recover'))
 $targetPath = Join-Path $bundle 'mother-target.json'
 $target = Read-ClientJson $targetPath
 if ([string]::IsNullOrWhiteSpace($target.server)) { $target.server = 'https://wccs-site.invalid' }

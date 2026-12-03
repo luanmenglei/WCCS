@@ -11,14 +11,19 @@ param(
 
 . (Join-Path $PSScriptRoot 'contest-common.ps1')
 function Save-SubmissionReceipt([string]$Path, [hashtable]$Receipt) {
-    $temporary = $Path + '.tmp'
     $bytes = [Text.Encoding]::UTF8.GetBytes(($Receipt | ConvertTo-Json -Depth 8))
-    $stream = [IO.File]::Open($temporary, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    $temporary = Join-Path ([IO.Path]::GetDirectoryName($Path)) ([Guid]::NewGuid().ToString('N') + '.tmp')
+    $stream = [IO.File]::Open($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
     try {
-        $stream.Write($bytes)
-        $stream.Flush($true)
-    } finally { $stream.Dispose() }
-    [IO.File]::Move($temporary, $Path, $true)
+        try {
+            $stream.Write($bytes)
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        [IO.File]::Move($temporary, $Path, $true)
+    } catch {
+        [IO.File]::Delete($temporary)
+        throw
+    }
 }
 $client = $null
 $multipart = $null
@@ -52,10 +57,14 @@ try {
             throw 'DOMjudge 要求源文件名以英文字母、数字或下划线开头，后续可包含加号、句点和减号。所在文件夹可使用中文和空格。'
         }
         if (-not $names.Add($name)) { throw '提交文件有同名项。' }
-        if ($item.PSIsContainer -or $item.Length -gt 1MB) { throw '请选择不超过 1 MiB 的源文件。' }
-        $bytes = [IO.File]::ReadAllBytes($path)
+        $stream = [IO.File]::OpenRead($path)
+        try {
+            $length = $stream.Length
+            if ($length -gt 1MB - $total) { throw '提交源文件合计超过 1 MiB。' }
+            $bytes = [byte[]]::new([int]$length)
+            $stream.ReadExactly($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
         $total += $bytes.Length
-        if ($total -gt 1MB) { throw '提交源文件合计超过 1 MiB。' }
         $sources += @{ name = $name; bytes = $bytes; sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() }
     }
     Write-Output "账号 $($user.username) · 比赛 $($config.contest_id) · 题目 $Problem · 语言 $Language"

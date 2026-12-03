@@ -55,7 +55,7 @@ function Initialize-ImageIdentity {
 }
 
 function Assert-ImageSealed {
-    param([string]$Directory)
+    param([string]$Directory, [switch]$ForOfflineMaintenance)
     $root = Get-ClientPath $Directory
     Assert-ClientTree $root
     $expected = @('package','image.json','ca.crt','login-template','support-packages')
@@ -75,15 +75,8 @@ function Assert-ImageSealed {
     }
     $configuration = Get-ImageConfiguration (Join-Path $root 'image.json')
     $null = Test-ClientPackage (Join-Path $root 'package')
-    if ((Get-FileHash -LiteralPath (Join-Path $root 'ca.crt')).Hash -ne $configuration.ca_sha256) {
-        throw 'image_ca_hash_mismatch'
-    }
-    $ca = [Security.Cryptography.X509Certificates.X509Certificate2]::new((Join-Path $root 'ca.crt'))
-    try {
-        $constraints = $ca.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.19' }
-        if ($ca.HasPrivateKey -or -not $constraints -or -not $constraints.CertificateAuthority -or
-            (Get-Date) -lt $ca.NotBefore -or (Get-Date) -ge $ca.NotAfter) { throw 'image_ca_invalid' }
-    } finally { $ca.Dispose() }
+    $ca = Read-ClientPublicCa (Join-Path $root 'ca.crt') $configuration.ca_sha256 -ForOfflineMaintenance:$ForOfflineMaintenance
+    $ca.Dispose()
 }
 
 function Copy-ImageSupportPackages {
@@ -99,8 +92,7 @@ function Copy-ImageSupportPackages {
         if ($entry.Name -ne $manifest.version) { throw 'image_support_version_mismatch' }
         $target = Join-Path $destinationRoot $entry.Name
         if (Test-Path -LiteralPath $target) {
-            $existing = Test-ClientPackage $target
-            if (($existing | ConvertTo-Json -Depth 32 -Compress) -ne ($manifest | ConvertTo-Json -Depth 32 -Compress)) { throw 'image_support_content_conflict' }
+            Assert-ClientPackageMatches $target $manifest
             continue
         }
         $staging = Join-Path $stagingRoot $manifest.version
@@ -110,8 +102,8 @@ function Copy-ImageSupportPackages {
             Remove-Item -LiteralPath $staging -Recurse -Force
         }
         Copy-Item -LiteralPath $entry.FullName -Destination $staging -Recurse
-        $null = Test-ClientPackage $staging
-        Move-Item -LiteralPath $staging -Destination $target
+        Assert-ClientPackageMatches $staging $manifest
+        Move-ClientDirectory $staging $target
     }
 }
 
@@ -148,8 +140,10 @@ function Publish-ImageLoginTemplate {
 
 function Assert-ImageDesktopRecovered {
     param([string]$InstallDirectory)
-    $pending = Join-Path $InstallDirectory 'data/device.desktop-image/pending.json'
-    if (Test-Path -LiteralPath $pending) { throw 'mother_desktop_recovery_pending' }
+    $directory = Join-Path $InstallDirectory 'data/device.desktop-image'
+    foreach ($name in @('pending.json', 'staging.json')) {
+        if (Test-Path -LiteralPath (Join-Path $directory $name)) { throw 'mother_desktop_recovery_pending' }
+    }
 }
 
 function Remove-ImageMotherMaterial {
@@ -229,10 +223,7 @@ function Get-ImageBootPlan {
     Test-ClientBinaries (Join-Path $Root 'bin') $installed
     $support = Join-Path $Root ('packages/' + $installed.version)
     if (Test-Path -LiteralPath $support) {
-        $manifest = Test-ClientPackage $support
-        if (($manifest | ConvertTo-Json -Depth 32 -Compress) -ne ($installed | ConvertTo-Json -Depth 32 -Compress)) {
-            throw 'image_installed_package_conflict'
-        }
+        Assert-ClientPackageMatches $support $installed
         return @{action='Start'; package=$support}
     }
     # Older upgrades retained binaries only. The schema-compatible baseline can start them.

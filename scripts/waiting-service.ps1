@@ -12,7 +12,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-if ($env:COMPUTERNAME -ne $ExpectedMachineName -or
+if (([Environment]::MachineName) -ne $ExpectedMachineName -or
     [guid](Get-ItemProperty 'HKLM:/SOFTWARE/Microsoft/Cryptography').MachineGuid -ne $ExpectedMachineGuid) {
     throw 'Explicit target machine identity does not match.'
 }

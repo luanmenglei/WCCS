@@ -16,7 +16,7 @@ using System.Net;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
-public sealed class ContestTestHandler : HttpMessageHandler {
+public sealed class ContestTestHandler : HttpClientHandler {
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) {
         if (request.RequestUri.AbsolutePath.EndsWith("/user"))
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
@@ -25,6 +25,13 @@ public sealed class ContestTestHandler : HttpMessageHandler {
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
                 Content = new StringContent("[{\"id\":\"hello\",\"label\":\"A\"}]") });
         string mode = Environment.GetEnvironmentVariable("WCCS_CONTEST_TEST_RESPONSE");
+        if (mode == "receipt_temp") {
+            var receipt = System.IO.Directory.GetFiles(".wccs-submissions", "*.json")[0];
+            System.IO.File.WriteAllText(receipt + ".tmp", "keep existing file");
+        }
+        if (mode == "oversized")
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) {
+                Content = new StringContent("{\"id\":\"123\",\"message\":\"" + new string('\u754c', 1400000) + "\"}") });
         if (mode == "lost")
             return Task.FromException<HttpResponseMessage>(new HttpRequestException("synthetic response loss"));
         var status = mode == "reject" ? HttpStatusCode.Forbidden :
@@ -34,7 +41,6 @@ public sealed class ContestTestHandler : HttpMessageHandler {
     }
 }
 '@
-function New-ContestHttpClient { return [Net.Http.HttpClient]::new([ContestTestHandler]::new()) }
 '''
 
 
@@ -65,6 +71,12 @@ class ContestScriptsTests(unittest.TestCase):
             env=os.environ | {"WCCS_CONTEST_TEST_RESPONSE": response},
         )
 
+    def install_mock_http(self):
+        common = self.scripts / "contest-common.ps1"
+        source = common.read_text(encoding="utf-8")
+        source = source.replace("[System.Net.Http.HttpClientHandler]::new()", "[ContestTestHandler]::new()")
+        common.write_text(source + MOCK_HTTP, encoding="utf-8")
+
     @unittest.skipUnless(shutil.which("g++"), "GNU C++ required")
     def test_compile_paths_and_failure_remove_stale_output(self):
         output = self.root / "结果 with spaces.exe"
@@ -76,13 +88,16 @@ class ContestScriptsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertFalse(output.exists())
         self.assertFalse(list(self.root.glob(".wccs-*.exe")))
+        output.mkdir()
+        result = self.run_script("compilecpp.ps1", str(self.source), "-o", str(output))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertTrue(output.is_dir())
 
     def test_submit_records_acceptance_rejection_and_uncertainty(self):
-        common = self.scripts / "contest-common.ps1"
-        common.write_text(common.read_text(encoding="utf-8") + MOCK_HTTP, encoding="utf-8")
+        self.install_mock_http()
         for response, expected_exit, state in [
             ("success", 0, "accepted"), ("reject", 3, "rejected"),
-            ("lost", 4, "unknown"), ("server", 4, "unknown"),
+            ("lost", 4, "unknown"), ("server", 4, "unknown"), ("oversized", 4, "unknown"),
         ]:
             with self.subTest(response=response):
                 before = set((self.root / ".wccs-submissions").glob("*.json"))
@@ -100,8 +115,7 @@ class ContestScriptsTests(unittest.TestCase):
                     self.assertEqual(len(list((self.root / ".wccs-submissions").glob("*.json"))), len(before) + 1)
 
     def test_launcher_submits_two_sources_in_order(self):
-        common = self.scripts / "contest-common.ps1"
-        common.write_text(common.read_text(encoding="utf-8") + MOCK_HTTP, encoding="utf-8")
+        self.install_mock_http()
         helper = self.root / "helper.cpp"
         helper.write_text("int helper(){return 1;}", encoding="utf-8")
         launcher = self.root / "contest-launch.ps1"
@@ -125,14 +139,35 @@ class ContestScriptsTests(unittest.TestCase):
         self.assertEqual(receipt["files"], [{"name": p.name, "sha256": digest(p)} for p in (self.source, helper)])
 
     def test_submit_checks_domjudge_filename_before_post(self):
-        common = self.scripts / "contest-common.ps1"
-        common.write_text(common.read_text(encoding="utf-8") + MOCK_HTTP, encoding="utf-8")
+        self.install_mock_http()
         invalid = self.root / "中文.cpp"
         invalid.write_bytes(self.source.read_bytes())
         result = self.run_script("submit.ps1", "A", str(invalid), "-Yes")
         self.assertEqual(result.returncode, 3)
         self.assertIn("DOMjudge", result.stderr)
         self.assertFalse((self.root / ".wccs-submissions").exists())
+
+    def test_submit_limits_combined_source_bytes_before_post(self):
+        self.install_mock_http()
+        extra = self.root / "extra.cpp"
+        extra.write_bytes(b"x" * (1024 * 1024 - self.source.stat().st_size))
+        arguments = ("submit.ps1", "A", str(self.source), str(extra), "-Yes")
+        result = self.run_script(*arguments)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with extra.open("ab") as stream:
+            stream.write(b"x")
+        result = self.run_script(*arguments)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("1 MiB", result.stderr)
+        self.assertEqual(len(list((self.root / ".wccs-submissions").glob("*.json"))), 1)
+
+    def test_receipt_update_preserves_existing_temporary_name(self):
+        self.install_mock_http()
+        result = self.run_script("submit.ps1", "A", str(self.source), "-Yes", response="receipt_temp")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt, = (self.root / ".wccs-submissions").glob("*.json")
+        self.assertEqual(json.loads(receipt.read_text(encoding="utf-8"))["state"], "accepted")
+        self.assertEqual(receipt.with_suffix(".json.tmp").read_text(encoding="utf-8"), "keep existing file")
 
     @unittest.skipUnless(shutil.which("g++"), "GNU C++ required")
     def test_activation_launcher_preserves_arguments_and_rejects_tampering(self):

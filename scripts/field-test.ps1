@@ -23,7 +23,7 @@ if ($ForceStop -and $Action -notin @('Recover', 'RemoveProvider', 'RollbackInsta
 # Refuse the wrong machine before creating files, changing ACLs or touching accounts.
 if ($Action -ne 'Verify') {
     $actualGuid = (Get-ItemProperty 'HKLM:/SOFTWARE/Microsoft/Cryptography').MachineGuid
-    Assert-ClientTarget $target.machine_name $target.machine_guid $env:COMPUTERNAME $actualGuid
+    Assert-ClientTarget $target.machine_name $target.machine_guid ([Environment]::MachineName) $actualGuid
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         throw '请右键点击对应 CMD 文件，选择“以管理员身份运行”。'

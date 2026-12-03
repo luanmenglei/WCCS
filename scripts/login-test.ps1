@@ -15,7 +15,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'client-common.ps1')
 $machineGuid = (Get-ItemProperty 'HKLM:/SOFTWARE/Microsoft/Cryptography').MachineGuid
-if ($env:COMPUTERNAME -ne $ExpectedMachineName -or $machineGuid -ne $ExpectedMachineGuid) {
+if (([Environment]::MachineName) -ne $ExpectedMachineName -or $machineGuid -ne $ExpectedMachineGuid) {
     throw 'The explicitly authorized Windows test machine does not match.'
 }
 if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne 'S-1-5-18') {

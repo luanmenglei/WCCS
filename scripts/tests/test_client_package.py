@@ -3,9 +3,13 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
+import ssl
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import zipfile
 
 
@@ -16,6 +20,9 @@ spec.loader.exec_module(package)
 
 
 class ClientPackageTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("openssl") or
+                         (Path(os.environ.get("ProgramFiles", "")) / "Git/usr/bin/openssl.exe").is_file(),
+                         "OpenSSL required for synthetic certificate generation")
     def test_image_delivery_rejects_private_target_material(self):
         image_spec = importlib.util.spec_from_file_location("image_package", SCRIPTS / "package-image.py")
         image_package = importlib.util.module_from_spec(image_spec)
@@ -25,11 +32,19 @@ class ClientPackageTests(unittest.TestCase):
             names = ["bin/wccs-agent.exe", "bin/wccs-session.exe", "bin/wccs-inventory.exe", "bin/wccs-login-provider.dll", "runtime/pwsh.exe"]
             names += ["scripts/" + name for name in package.SCRIPTS]
             source = root / "client.zip"
-            package.write_archive(source, {name: b"synthetic" for name in names}, {
+            base_files = {name: b"synthetic" for name in names}
+            base_files["scripts/client-field.ps1"] = (SCRIPTS / "client-field.ps1").read_bytes()
+            package.write_archive(source, base_files, {
                 "schema_version": 1, "state_schema": 1, "target": "x86_64-pc-windows-msvc", "version": "test",
             })
             ca = root / "ca.crt"
-            ca.write_bytes(b"synthetic CA")
+            tool_spec = importlib.util.spec_from_file_location("site_tool", SCRIPTS / "site-tool.py")
+            site_tool = importlib.util.module_from_spec(tool_spec)
+            tool_spec.loader.exec_module(site_tool)
+            site_tool.openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                              "-noenc", "-days", "1", "-subj", "/CN=Synthetic WCCS Test",
+                              "-addext", "basicConstraints=critical,CA:TRUE",
+                              "-keyout", root / "test.key", "-out", ca)
             target = {"machine_name": "503-41", "machine_guid": "00000000-0000-0000-0000-000000000001",
                       "install_directory": "C:/Program Files/WCCS", "service_name": "WCCS-Agent",
                       "server": "https://example.test", "ca_sha256": package.digest(ca.read_bytes())}
@@ -40,12 +55,45 @@ class ClientPackageTests(unittest.TestCase):
                 self.assertNotIn("image/mother-target.json", archive.namelist())
                 self.assertNotIn("device.json", archive.namelist())
                 self.assertIn("M3-M5-FIELD-GUIDE.md", archive.namelist())
-                contest = json.loads(archive.read("contest-scripts-v1.json"))
+                contest = json.loads(archive.read("contest-scripts-v2.json"))
+                self.assertEqual(contest["version"], "v2")
                 self.assertEqual(contest["runtime_file_version"], "7.6.9.500")
                 self.assertEqual({item["path"] for item in contest["files"]},
                                  {"compilecpp.ps1", "submit.ps1", "contest-common.ps1"})
             with self.assertRaises(ValueError):
                 image_package.build(source, ca, target | {"enrollment_token": "synthetic-secret"}, root / "bad.zip")
+            for server in ("https://user:synthetic@example.test", "https://example.test/?token=synthetic"):
+                with self.assertRaises(ValueError):
+                    image_package.build(source, ca, target | {"server": server}, root / "bad.zip")
+                self.assertFalse((root / "bad.zip").exists())
+            with patch.object(image_package, "MAX_CLIENT_BYTES", 10):
+                with self.assertRaisesRegex(ValueError, "unpacking limit"):
+                    image_package.build(source, ca, target, root / "bad.zip")
+            pem = ca.read_bytes()
+            der = ssl.PEM_cert_to_DER_cert(pem.decode("ascii"))
+            image_package.validate_public_ca(der)
+            site_args = SimpleNamespace(client=source, ca=ca, output=root / "site.zip")
+            site_tool.bundle(site_args)
+            with zipfile.ZipFile(site_args.output) as archive:
+                self.assertEqual(archive.read("image/ca.crt"), pem)
+            site_args.output = root / "bad-site.zip"
+            for invalid in (pem + (root / "test.key").read_bytes(), der + b"trailing data", pem + pem):
+                ca.write_bytes(invalid)
+                with self.assertRaises(ValueError):
+                    image_package.build(source, ca, target | {"ca_sha256": package.digest(invalid)}, root / "bad.zip")
+                self.assertFalse((root / "bad.zip").exists())
+                with self.assertRaises(ValueError):
+                    site_tool.bundle(site_args)
+                self.assertFalse(site_args.output.exists())
+            ca.write_bytes(pem)
+            contaminated = root / "private.zip"
+            package.write_archive(contaminated, {name: b"synthetic" for name in names} |
+                                  {"extra.txt": (root / "test.key").read_bytes()}, {
+                                      "schema_version": 1, "state_schema": 1, "target": "x86_64-pc-windows-msvc", "version": "test",
+                                  })
+            with self.assertRaisesRegex(ValueError, "私钥"):
+                image_package.build(contaminated, ca, target, root / "bad.zip")
+            self.assertFalse((root / "bad.zip").exists())
 
     @unittest.skipUnless(os.name == "nt", "Windows image routines")
     def test_image_identity_independence_retry_and_seal(self):
@@ -76,13 +124,15 @@ class ClientPackageTests(unittest.TestCase):
                 package.write_archive(first, files, {})
 
     def test_archive_refuses_windows_aliases_and_traversal(self):
-        for name in ("../escape", "C:/escape", "/escape", "bin/../x", "bin/.. /x", "bin/x.", "CON.txt", "bin//x"):
+        for name in ("../escape", "C:/escape", "/escape", "bin/../x", "bin/.. /x", "bin/x.", "CON.txt",
+                     "bin//x", "bin/con .txt", "MANIFEST.JSON", "Manifest.Json/child"):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
                 with self.assertRaises(ValueError):
                     package.write_archive(Path(temporary) / "bad.zip", {name: b"x"}, {})
         with tempfile.TemporaryDirectory() as temporary:
-            with self.assertRaises(ValueError):
-                package.write_archive(Path(temporary) / "bad.zip", {"bin/a": b"x", "BIN/A": b"y"}, {})
+            for other in ("BIN/A", "BIN/A/child"):
+                with self.assertRaises(ValueError):
+                    package.write_archive(Path(temporary) / "bad.zip", {"bin/a": b"x", other: b"y"}, {})
 
     @unittest.skipUnless(os.name == "nt", "Windows filesystem transaction coverage")
     def test_powershell_package_identity_rollback_and_redaction(self):
@@ -118,6 +168,16 @@ class ClientPackageTests(unittest.TestCase):
                 result = subprocess.run(command + ["-Action", action, "-Target", str(target)], text=True, capture_output=True, timeout=30)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("target_identity_mismatch", result.stderr)
+            # A cloned machine can share the synthetic GUID. The process environment
+            # must not supply the second half of the installation identity.
+            result = subprocess.run(["pwsh", "-NoProfile", "-Command",
+                "function Get-ItemProperty { @{MachineGuid='00000000-0000-0000-0000-000000000000'} }; "
+                "& $env:WCCS_TEST_FIELD -Action Preflight -Target $env:WCCS_TEST_TARGET"],
+                env=os.environ | {"COMPUTERNAME": "INTENTIONALLY-WRONG",
+                                  "WCCS_TEST_FIELD": command[-1], "WCCS_TEST_TARGET": str(target)},
+                capture_output=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"target_identity_mismatch", result.stderr)
             result = subprocess.run(command + ["-Action", "InvalidAction"], text=True, capture_output=True, timeout=30)
             self.assertNotEqual(result.returncode, 0)
             result = subprocess.run(command + ["-Action", "Install"], text=True, capture_output=True, timeout=30)

@@ -25,6 +25,7 @@ if ($Action -eq 'Verify') {
 if (-not $IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
     throw 'windows_x64_required'
 }
+$machineName = [Environment]::MachineName
 $machineGuid = (Get-ItemProperty 'HKLM:/SOFTWARE/Microsoft/Cryptography').MachineGuid
 $os = Get-CimInstance Win32_OperatingSystem
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -32,6 +33,7 @@ $elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Adminis
 $step = 'target'
 $root = $null
 $lock = $null
+$ca = $null
 $targetInfo = $null
 $operation = [guid]::NewGuid().ToString('N')
 $fieldFailed = $false
@@ -79,17 +81,14 @@ function Stop-ClientService {
 function Save-SupportPackage {
     $destination = Join-Path $root ('packages/' + $manifest.version)
     if (Test-Path -LiteralPath $destination) {
-        $existing = Test-ClientPackage $destination
-        if (($existing | ConvertTo-Json -Depth 32 -Compress) -ne ($manifest | ConvertTo-Json -Depth 32 -Compress)) {
-            throw 'immutable_support_version_mismatch'
-        }
+        Assert-ClientPackageMatches $destination $manifest
         return $destination
     }
     $staging = Join-Path $root ('package-staging-' + $operation)
     Copy-Item -LiteralPath $package -Destination $staging -Recurse
-    $null = Test-ClientPackage $staging
+    Assert-ClientPackageMatches $staging $manifest
     New-Item -ItemType Directory -Path (Join-Path $root 'packages') -Force | Out-Null
-    Move-Item -LiteralPath $staging -Destination $destination
+    Move-ClientDirectory $staging $destination
     return $destination
 }
 
@@ -97,12 +96,16 @@ function Invoke-SystemOperation {
     param([string]$SystemAction)
     $support = Save-SupportPackage
     $systemOperation = [guid]::NewGuid().ToString('N')
-    Write-ClientJson (Join-Path $root 'data/system-request.json') @{
-        operation=$systemOperation; parent_operation=$operation; action=$SystemAction; machine_name=$targetInfo.machine_name; machine_guid=$targetInfo.machine_guid
-    }
+    $systemLock = [IO.File]::Open((Join-Path $root 'data/system.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    try {
+        Write-ClientJson (Join-Path $root 'data/system-request.json') @{
+            operation=$systemOperation; parent_operation=$operation; action=$SystemAction; machine_name=$targetInfo.machine_name; machine_guid=$targetInfo.machine_guid
+        }
+    } finally { $systemLock.Dispose() }
     $taskName = 'WCCS-Field-' + $systemOperation
     $arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
-        (Join-Path $support 'scripts/client-system.ps1') + '" -InstallDirectory "' + $root + '"'
+        (Join-Path $support 'scripts/client-system.ps1') + '" -InstallDirectory "' + $root +
+        '" -ExpectedOperation ' + $systemOperation + ' -ExpectedAction ' + $SystemAction
     $taskAction = New-ScheduledTaskAction -Execute (Join-Path $support 'runtime/pwsh.exe') -Argument $arguments
     $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 3) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
@@ -116,7 +119,9 @@ function Invoke-SystemOperation {
             if (Test-Path -LiteralPath $resultPath) {
                 $result = Read-ClientJson $resultPath
                 if ($result.operation -eq $systemOperation) {
-                    if (-not $result.success) { throw 'system_operation_failed_see_diagnose' }
+                    if ($result.action -cne $SystemAction -or $result.success -isnot [bool] -or -not $result.success) {
+                        throw 'system_operation_failed_see_diagnose'
+                    }
                     return
                 }
             }
@@ -138,7 +143,7 @@ function Export-ClientEvidence {
     $destination = New-EvidenceDirectory
     $evidence = [ordered]@{
         schema_version=1; operation=$operation; action=$Action; collected_at=(Get-Date).ToUniversalTime().ToString('o')
-        machine_name=$env:COMPUTERNAME; machine_guid=$machineGuid; package_version=$manifest.version
+        machine_name=$machineName; machine_guid=$machineGuid; package_version=$manifest.version
         os_build=[int]$os.BuildNumber; elevated=$elevated; powershell=$PSVersionTable.PSVersion.ToString()
         checks=@(); inventory='failed'; evidence_context=$EvidenceContext; tools_configuration_supplied=[bool]$ToolsConfiguration
     }
@@ -183,7 +188,7 @@ function Export-ClientEvidence {
         if ($evidence.login_configured) {
             try {
                 $login = Read-ClientJson (Join-Path $root 'data/device.login-native.json')
-                $computer = [ADSI]('WinNT://' + $env:COMPUTERNAME)
+                $computer = [ADSI]('WinNT://' + $machineName)
                 $teaching = $computer.Children | Where-Object { $_.SchemaClassName -eq 'User' -and $_.Name.Value -eq $login.teaching_name }
                 $evidence.teaching_enabled = [bool]($teaching -and -not ([int]$teaching.UserFlags.Value -band 2))
             } catch { $evidence.teaching_enabled = 'unknown' }
@@ -239,10 +244,10 @@ function Export-ClientEvidence {
     $public = Join-Path $destination 'export'
     New-Item -ItemType Directory -Path $public | Out-Null
     Write-ClientJson (Join-Path $public 'evidence.json') $evidence
-    Compress-Archive -LiteralPath (Join-Path $public 'evidence.json') -DestinationPath (Join-Path $destination ('evidence-' + $env:COMPUTERNAME + '-' + $operation + '.zip'))
+    Compress-Archive -LiteralPath (Join-Path $public 'evidence.json') -DestinationPath (Join-Path $destination ('evidence-' + $machineName + '-' + $operation + '.zip'))
     if ($Action -eq 'Collect') {
         Write-ClientJson (Join-Path $destination 'target.json') @{
-            machine_name=$env:COMPUTERNAME; machine_guid=$machineGuid; install_directory='C:\Program Files\WCCS'
+            machine_name=$machineName; machine_guid=$machineGuid; install_directory='C:\Program Files\WCCS'
             service_name='WCCS-Agent'; server='https://192.0.2.10'; ca_sha256='REPLACE_WITH_VERIFIED_CA_SHA256'
         }
     }
@@ -255,7 +260,7 @@ try {
     if ($ForceStop -and $Action -notin @('Recover','RemoveProvider','RollbackInstall')) { throw 'force_stop_requires_recovery_action' }
     if (-not $Target) { throw 'explicit_target_file_required' }
     $targetInfo = Read-ClientJson $Target
-    Assert-ClientTarget $targetInfo.machine_name $targetInfo.machine_guid $env:COMPUTERNAME $machineGuid
+    Assert-ClientTarget $targetInfo.machine_name $targetInfo.machine_guid $machineName $machineGuid
     if ($targetInfo.service_name -notmatch '^WCCS-[A-Za-z0-9-]{1,60}$') { throw 'invalid_service_name' }
     $root = Get-ClientPath $targetInfo.install_directory
     if ((Split-Path -Parent $root) -ne [Environment]::GetFolderPath('ProgramFiles')) { throw 'direct_program_files_child_required' }
@@ -267,7 +272,7 @@ try {
         Assert-ClientTree $root
         Assert-ClientProtected $root
         $receipt = Read-ClientJson (Join-Path $root 'field-installation.json')
-        Assert-ClientTarget $receipt.machine_name $receipt.machine_guid $env:COMPUTERNAME $machineGuid
+        Assert-ClientTarget $receipt.machine_name $receipt.machine_guid $machineName $machineGuid
         if ($receipt.service_name -ne $targetInfo.service_name) { throw 'installation_service_mismatch' }
         Assert-ClientProtected (Join-Path $root 'data')
         $lock = [IO.File]::Open((Join-Path $root 'data/field.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
@@ -288,7 +293,7 @@ try {
     }
     if ($Action -in @('Install','Preflight')) {
         $step = 'installation_inputs'
-        $null = Get-Command Register-ScheduledTask, Import-Certificate -ErrorAction Stop
+        $null = Get-Command Register-ScheduledTask -ErrorAction Stop
         $requiredBytes = ($manifest.files | Measure-Object -Property size -Sum).Sum + 128MB
         $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($root))
         if ($drive.AvailableFreeSpace -lt $requiredBytes) { throw 'insufficient_installation_space' }
@@ -304,11 +309,7 @@ try {
         $targetInfo.server = Get-ClientOrigin $targetInfo.server
         $discovery = $targetInfo.server -eq 'https://wccs-site.invalid'
         if ($seed.server -and (Get-ClientOrigin $seed.server) -ne $targetInfo.server) { throw 'https_origin_mismatch' }
-        if ($targetInfo.ca_sha256 -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $CaCertificate).Hash -ne $targetInfo.ca_sha256) { throw 'ca_hash_mismatch' }
-        $ca = [Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path -LiteralPath $CaCertificate).Path)
-        $constraints = $ca.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.19' }
-        if ($ca.HasPrivateKey -or -not $constraints -or -not $constraints.CertificateAuthority -or
-            (Get-Date) -lt $ca.NotBefore -or (Get-Date) -ge $ca.NotAfter) { throw 'ca_invalid_or_expired' }
+        $ca = Read-ClientPublicCa $CaCertificate $targetInfo.ca_sha256
         if (Test-Path -LiteralPath (Join-Path $root 'field-installation.json')) {
             if ($receipt.device_id -ne $seed.device_id -or $receipt.ca_thumbprint -ne $ca.Thumbprint -or $receipt.server -ne $targetInfo.server) { throw 'installation_configuration_mismatch' }
             $identityPath = Join-Path $root 'data/device.json'
@@ -325,13 +326,14 @@ try {
             New-Item -ItemType Directory -Path (Join-Path $root 'data') | Out-Null
             Set-ClientProtection (Join-Path $root 'data') -Private
             $lock = [IO.File]::Open((Join-Path $root 'data/field.lock'), 'CreateNew', 'ReadWrite', 'None')
-            $receipt = @{schema_version=1; machine_name=$env:COMPUTERNAME; machine_guid=$machineGuid; service_name=$targetInfo.service_name
+            $receipt = @{schema_version=1; machine_name=$machineName; machine_guid=$machineGuid; service_name=$targetInfo.service_name
                 device_id=$seed.device_id; ca_thumbprint=$ca.Thumbprint; server=$targetInfo.server; complete=$false; ca_added=$false}
             Write-ClientJson (Join-Path $root 'field-installation.json') $receipt
             $command = '"' + (Join-Path $root 'bin/wccs-agent.exe') + '" --service ' + $targetInfo.service_name + ' --identity "' + (Join-Path $root 'data/device.json') + '" --session-exe "' + (Join-Path $root 'bin/wccs-session.exe') + '" --managed'
             Write-ClientJson (Join-Path $root 'installation.json') @{name=$targetInfo.service_name; command=$command; identity_source=$(if ($discovery) { Join-Path $root 'data/install-site-seed.json' } else { [IO.Path]::GetFullPath($Identity) })}
         }
         if ($receipt.complete) {
+            Assert-ClientUpdateSettled $root
             $installed = Read-ClientJson (Join-Path $root 'installed-package.json')
             if ($installed.version -ne $manifest.version) { throw 'use_upgrade_for_version_change' }
             if (($installed | ConvertTo-Json -Depth 32 -Compress) -ne ($manifest | ConvertTo-Json -Depth 32 -Compress)) { throw 'immutable_version_mismatch' }
@@ -341,7 +343,7 @@ try {
         }
         if ($existingService -and $existingService.State -ne 'Stopped') { throw 'incomplete_installation_stop_service_before_retry' }
         $step = 'copy_and_service'
-        $null = Save-SupportPackage
+        $support = Save-SupportPackage
         if ($discovery) {
             # Bind the credential to the site name before SCM can launch the new service.
             $seed.server = $targetInfo.server
@@ -349,9 +351,9 @@ try {
             Write-ClientJson $Identity $seed
             [IO.File]::WriteAllBytes((Join-Path $root 'data/device.site-ca.der'), $ca.RawData)
         }
-        & (Join-Path $PSScriptRoot 'waiting-service.ps1') -Action Install -Name $targetInfo.service_name -ExpectedMachineName $targetInfo.machine_name -ExpectedMachineGuid $targetInfo.machine_guid -InstallDirectory $root -Identity $Identity -BinaryDirectory (Join-Path $package 'bin') | Out-Null
+        & (Join-Path $support 'scripts/waiting-service.ps1') -Action Install -Name $targetInfo.service_name -ExpectedMachineName $targetInfo.machine_name -ExpectedMachineGuid $targetInfo.machine_guid -InstallDirectory $root -Identity $Identity -BinaryDirectory (Join-Path $support 'bin') | Out-Null
         foreach ($name in @('wccs-inventory.exe','wccs-login-provider.dll')) {
-            Copy-Item -LiteralPath (Join-Path $package ('bin/' + $name)) -Destination (Join-Path $root ('bin/' + $name)) -Force
+            Copy-Item -LiteralPath (Join-Path $support ('bin/' + $name)) -Destination (Join-Path $root ('bin/' + $name)) -Force
         }
         Write-ClientJson (Join-Path $root 'installed-package.json') $manifest
         Test-ClientBinaries (Join-Path $root 'bin') $manifest
@@ -372,7 +374,11 @@ try {
         } elseif (-not (Test-Path -LiteralPath ('Cert:/LocalMachine/Root/' + $ca.Thumbprint))) {
             $receipt.ca_added = $true
             Write-ClientJson (Join-Path $root 'field-installation.json') $receipt
-            Import-Certificate -FilePath (Resolve-Path -LiteralPath $CaCertificate).Path -CertStoreLocation Cert:/LocalMachine/Root | Out-Null
+            $store = [Security.Cryptography.X509Certificates.X509Store]::new('Root', 'LocalMachine')
+            try {
+                $store.Open('ReadWrite')
+                $store.Add($ca)
+            } finally { $store.Dispose() }
         }
         $step = 'server_configuration'
         $connection = Join-Path $root 'data/install-connection.json'
@@ -394,17 +400,15 @@ try {
         'Diagnose' { Export-ClientEvidence -Installed }
         'Stop' { Stop-ClientService }
         'Start' {
+            Assert-ClientUpdateSettled $root
             $installed = Read-ClientJson (Join-Path $root 'installed-package.json')
             Test-ClientBinaries (Join-Path $root 'bin') $installed
-            $update = Join-Path $root 'data/update.json'
-            if (Test-Path -LiteralPath $update) {
-                if ((Read-ClientJson $update).status -notin @('committed','rolled_back')) { throw 'pending_update_requires_rollback' }
-            }
             if (-not $receipt.complete) { throw 'installation_incomplete' }
             Start-Service -Name $targetInfo.service_name
             (Get-Service -Name $targetInfo.service_name).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
         }
         'Upgrade' {
+            Assert-ClientUpdateSettled $root
             $current = Read-ClientJson (Join-Path $root 'installed-package.json')
             if ($current.state_schema -ne $manifest.state_schema) { throw 'state_version_mismatch' }
             if ($current.version -eq $manifest.version) {
@@ -415,8 +419,8 @@ try {
             }
             Stop-ClientService
             Invoke-SystemOperation 'Recover'
-            $null = Save-SupportPackage
-            Update-ClientBinaries $root $package $manifest
+            $support = Save-SupportPackage
+            Update-ClientBinaries $root $support $manifest
             Write-Output 'upgrade_complete_service_stopped_run_start_then_diagnose'
         }
         'Rollback' {
@@ -448,7 +452,7 @@ try {
         'InitializeLogin' {
             if (-not $LoginConfiguration) { throw 'login_configuration_required' }
             $configuration = Read-ClientJson $LoginConfiguration
-            Assert-ClientTarget $configuration.machine_name $configuration.machine_guid $env:COMPUTERNAME $machineGuid
+            Assert-ClientTarget $configuration.machine_name $configuration.machine_guid $machineName $machineGuid
             $null = Get-ClientPath $configuration.work_directory
             Stop-ClientService
             Invoke-SystemOperation 'Recover'
@@ -475,6 +479,7 @@ try {
     Write-Error -Message ('field_failed step=' + $step + ' code=' + $_.FullyQualifiedErrorId.Split(',')[0]) -ErrorAction Continue
     exit 1
 } finally {
+    if ($ca) { $ca.Dispose() }
     if ($lock) {
         try {
             $secret = Join-Path $root 'data/recovery.secret'

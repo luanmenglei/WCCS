@@ -11,7 +11,6 @@ import re
 import secrets
 import shutil
 import socket
-import ssl
 import subprocess
 import sys
 import tempfile
@@ -100,18 +99,8 @@ def bundle(args):
     spec = importlib.util.spec_from_file_location("image_package", ROOT / "scripts/package-image.py")
     image = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(image)
-    ca = Path(args.ca).read_bytes()
-    if not re.fullmatch(rb"\s*-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*", ca):
-        raise ValueError("请选择仅含一张公开 CA 证书的 PEM 文件")
-    trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    trust.load_verify_locations(cadata=ca.decode("ascii"))
-    if trust.cert_store_stats()["x509_ca"] != 1:
-        raise ValueError("需要 CA 证书")
+    ca = image.read_public_ca(args.ca, pem_only=True)
     version, files = image.read_verified_client(args.client)
-    private_pem = re.compile(rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----\r?\n[A-Za-z0-9+/=]{16,}")
-    for name, data in files.items():
-        if Path(name).suffix.lower() in {".key", ".pem", ".p12", ".pfx"} or private_pem.search(data):
-            raise ValueError("基础客户端包中含疑似私钥材料，请重新构建")
     if b"device.site-ca.der" not in files["scripts/client-field.ps1"]:
         raise ValueError("请用支持赛场发现的源码重新构建客户端")
     cfg = dict(schema_version=1, image_version=version, server="https://" + HOST,

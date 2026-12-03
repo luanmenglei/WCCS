@@ -100,7 +100,12 @@ New-Item -ItemType Directory -Path (Split-Path -Parent $desktopJournal) -Force |
 $rejected = $false
 try { Remove-ImageMotherMaterial $cleanupPath $cleanup } catch { $rejected = $_.Exception.Message -eq 'mother_desktop_recovery_pending' }
 if (-not $rejected -or -not (Test-Path -LiteralPath $cleanupState)) { throw 'incomplete_desktop_removed_during_seal' }
-Remove-Item -LiteralPath $desktopJournal
+$stagingRecord = Join-Path (Split-Path -Parent $desktopJournal) 'staging.json'
+Move-Item -LiteralPath $desktopJournal -Destination $stagingRecord
+$rejected = $false
+try { Remove-ImageMotherMaterial $cleanupPath $cleanup } catch { $rejected = $_.Exception.Message -eq 'mother_desktop_recovery_pending' }
+if (-not $rejected -or -not (Test-Path -LiteralPath $stagingRecord)) { throw 'staged_desktop_removed_during_seal' }
+Remove-Item -LiteralPath $stagingRecord
 Remove-ImageMotherMaterial $cleanupPath $cleanup
 Remove-ImageMotherMaterial $cleanupPath $cleanup
 if ((Test-Path -LiteralPath $cleanupRoot) -or (Test-Path -LiteralPath $cleanupState)) { throw 'cleanup_retry_failed' }

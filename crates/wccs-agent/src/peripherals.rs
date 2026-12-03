@@ -1,4 +1,5 @@
 //! Windows interface notifications. The callback never opens devices or reads input.
+use crate::http_response::SuccessResponse;
 use crate::{AgentResult as Result, identity::Identity};
 use std::{
     ffi::c_void,
@@ -175,7 +176,7 @@ pub fn worker(path: &Path, instance: &str, stop: Arc<AtomicBool>) {
                 .header("X-WCCS-Device-ID", identity.device_id)
                 .json(&pending)
                 .send()?
-                .error_for_status()?
+                .require_success()?
                 .json()?;
             if ack["accepted"] != pending.events.len() {
                 return Err("peripheral_ack_mismatch".into());

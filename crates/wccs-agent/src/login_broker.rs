@@ -50,6 +50,28 @@ impl Drop for Broker {
     }
 }
 impl Broker {
+    pub fn is_running(&self) -> bool {
+        !self.stop.load(Ordering::Acquire)
+            && self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_offer(&self) -> bool {
+        self.state.lock().unwrap().offer.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_worker(stop: Arc<AtomicBool>, worker: thread::JoinHandle<()>) -> Self {
+        Self {
+            state: Default::default(),
+            stop,
+            worker: Some(worker),
+        }
+    }
+
     pub fn start() -> Result<Self> {
         let state = Arc::new(Mutex::new(State::default()));
         let stop = Arc::new(AtomicBool::new(false));

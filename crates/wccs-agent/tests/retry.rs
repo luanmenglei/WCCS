@@ -172,3 +172,218 @@ fn lost_result_response_retries_identical_persisted_payload() {
     // The directory is uniquely created by this test under the OS temporary path.
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn maintenance_polls_before_replay_and_redelivery_keeps_the_original_outcome() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let root = std::env::temp_dir().join(format!("wccs-maintenance-poll-{}", token()));
+    fs::create_dir(&root).unwrap();
+    let identity = root.join("device.json");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let enrollment = token();
+    let binding = wccs_protocol::digest(&format!("device:{enrollment}"));
+    fs::write(&identity, json!({"server":server,"device_id":"device","enrollment_token":enrollment,"device_token":token()}).to_string()).unwrap();
+    let offered = json!({"schema_version":1,"job_id":"fresh","request_id":"request","device_id":"device","generation":1,"device_version":1,"address_version":1,"session_key":"recovery-simulation","instance_id":"instance","expires_at":now()+600,"template":{"operation":"shutdown"},"identity":{"contest_id":"identification","contest_name":"test","contest_version":0,"participant_id":"","name":"device","school":"","seat_id":"","seat_label":"1","room_id":"","room_version":0}});
+    let mut originals = Vec::new();
+    for i in 0..6 {
+        let id = format!("old-{i}");
+        let group = if i % 2 == 0 {
+            "maintenance"
+        } else {
+            "maintenance-v2"
+        };
+        let directory = identity.with_extension(group);
+        fs::create_dir_all(&directory).unwrap();
+        let mut command = offered.clone();
+        command["job_id"] = json!(id);
+        let record = json!({"server":server,"device_binding":binding,"command":command,"acknowledged":false,
+            "result":{"schema_version":1,"job_id":id,"command_digest":wccs_protocol::digest(&command.to_string()),"stage":"failed","detail":"execution_failed"}});
+        let path = directory.join(format!("{id}.json"));
+        let bytes = serde_json::to_vec(&record).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        originals.push((path, bytes));
+    }
+    // Exercise the release executable too when validating an extracted candidate package.
+    let binary = std::env::var_os("WCCS_TEST_MAINTENANCE_AGENT")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_wccs-agent").into());
+    let fresh = identity.with_extension("maintenance-v2").join("fresh.json");
+    let mut attempts = BTreeSet::new();
+    for round in 0..6 {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let traffic = Arc::clone(&events);
+        let stop = Arc::clone(&done);
+        let offered = offered.clone();
+        let socket = listener.try_clone().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let worker = thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let mut stream = match socket.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                let (path, body) = request(&mut stream);
+                if path.contains("/maintenance/poll ") {
+                    traffic.lock().unwrap().push("poll".to_owned());
+                    if round < 2 {
+                        reply(
+                            &mut stream,
+                            &json!({"schema_version":1,"server_time":now(),"command":offered}),
+                        );
+                        continue;
+                    }
+                } else {
+                    assert!(path.contains("/maintenance/result "));
+                    let id = body["job_id"].as_str().unwrap();
+                    let stage = body["stage"].as_str().unwrap();
+                    traffic.lock().unwrap().push(format!("{id}/{stage}"));
+                    if id == "fresh" {
+                        let mut ack = json!({"accepted":true,"job_id":id,"stage":stage});
+                        if round == 0 && stage == "succeeded" {
+                            ack["padding"] = json!("x".repeat(17_000));
+                        }
+                        reply(&mut stream, &ack);
+                        continue;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let output = Command::new(&binary)
+            .arg("--recovery-test")
+            .arg(&identity)
+            .arg("instance")
+            .output()
+            .unwrap();
+        done.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        let traffic = events.lock().unwrap();
+        let (old, foreground) = traffic
+            .split_last()
+            .expect("expected maintenance HTTP requests");
+        assert!(old.starts_with("old-") && old.ends_with("/failed"));
+        assert!(attempts.insert(old.clone()));
+        match round {
+            0 => {
+                assert_eq!(
+                    foreground,
+                    [
+                        "poll",
+                        "fresh/accepted",
+                        "fresh/executing",
+                        "poll",
+                        "fresh/succeeded"
+                    ]
+                );
+                assert!(!output.status.success());
+                let saved: Value = serde_json::from_slice(&fs::read(&fresh).unwrap()).unwrap();
+                assert_eq!(saved["result"]["detail"], "shutdown_requested");
+            }
+            1 => {
+                assert_eq!(foreground, ["poll", "fresh/succeeded"]);
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(!fresh.exists());
+                assert!(
+                    fresh
+                        .with_file_name("confirmed")
+                        .join("fresh.json")
+                        .is_file()
+                );
+            }
+            _ => {
+                assert_eq!(foreground, ["poll"]);
+                assert!(!output.status.success());
+            }
+        }
+    }
+    for (path, bytes) in originals {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn recovery_simulation_leaves_native_preparation_journals_for_the_service() {
+    let root = std::env::temp_dir().join(format!("wccs-native-scope-{}", token()));
+    let identity = root.join("device.json");
+    let desktop = root.join("desktop");
+    let group = identity.with_extension("maintenance");
+    let transactions = identity.with_extension("preparation");
+    fs::create_dir_all(desktop.join("WCCS")).unwrap();
+    fs::create_dir_all(&group).unwrap();
+    fs::create_dir_all(&transactions).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let enrollment = token();
+    fs::write(&identity,json!({"server":server,"device_id":"device","enrollment_token":enrollment,"device_token":token()}).to_string()).unwrap();
+    let command = json!({"schema_version":1,"job_id":"job","request_id":"request","device_id":"device","generation":1,"device_version":1,"address_version":1,"session_key":"session","instance_id":"instance","expires_at":10,"template":{"operation":"prepare_desktop","profile_version":1},
+        "identity":{"contest_id":"identification","contest_name":"test","contest_version":0,"participant_id":"","name":"device","school":"127.0.0.1","seat_id":"","seat_label":"1","room_id":"","room_version":0},
+        "preparation":{"version":1,"tools":[],"profile":{"schema_version":1,"tool_version":1,"work_directory":root,"desktop_directory":desktop,"script_directory":root.join("scripts"),"links":[],"package":null}}});
+    let mut record = json!({"server":server,"device_binding":wccs_protocol::digest(&format!("device:{enrollment}")),"command":command,"acknowledged":false,
+        "result":{"schema_version":1,"job_id":"job","command_digest":wccs_protocol::digest(&command.to_string()),"stage":"executing","detail":"preparation_started"}});
+    let paths = [".wccs-owner.json", "恢复后关机.lnk", "恢复后重启.lnk"]
+        .map(|n| desktop.join("WCCS").join(n));
+    let outputs: Vec<_> = paths
+        .iter()
+        .map(|p| {
+            fs::write(p, b"new").unwrap();
+            json!({"path":p,"content":b"new","previous":b"old"})
+        })
+        .collect();
+    let transaction=json!({"schema":1,"job_id":"job","completion":"desktop_updated","phase":"applying","files":outputs}).to_string();
+    let journal = transactions.join("job.json");
+    fs::write(&journal, &transaction).unwrap();
+    let pending = group.join("job.json");
+    fs::write(&pending, record.to_string()).unwrap();
+    let executable = std::env::var_os("WCCS_TEST_MAINTENANCE_AGENT")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_wccs-agent").into());
+    let run = || {
+        Command::new(&executable)
+            .arg("--recovery-test")
+            .arg(&identity)
+            .arg("instance")
+            .output()
+            .unwrap()
+    };
+    let result = run();
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("preparation_recovery_requires_system_service")
+    );
+    assert_eq!(fs::read_to_string(&pending).unwrap(), record.to_string());
+    fs::remove_file(&pending).unwrap();
+    record["result"]["stage"] = json!("failed");
+    record["result"]["detail"] = json!("rollback_failed");
+    record["acknowledged"] = json!(true);
+    fs::write(group.join("confirmed/job.json"), record.to_string()).unwrap();
+    let result = run();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("maintenance_rollback_pending"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(fs::read_to_string(&journal).unwrap(), transaction);
+    for path in paths {
+        assert_eq!(fs::read(path).unwrap(), b"new");
+    }
+    fs::remove_dir_all(root).unwrap();
+}

@@ -1,4 +1,5 @@
 //! Post-contest file operations. Simulation is confined to the identity's sibling test directory.
+use crate::http_response::SuccessResponse;
 use crate::{file_transaction, host::Result, login_native};
 use std::{
     fs,
@@ -27,40 +28,16 @@ struct OpenTree {
     files: Vec<fs::File>,
     guards: Vec<fs::File>,
 }
-fn volume(path: &Path, simulation: bool) -> Result<Volume> {
-    if simulation {
-        return Ok(Volume {
-            guid: "simulation".into(),
-            serial: "simulation".into(),
-            label: "独立临时目录".into(),
-            system: false,
-        });
+mod destination;
+use destination::Destination;
+
+fn simulation_volume() -> Volume {
+    Volume {
+        guid: "simulation".into(),
+        serial: "simulation".into(),
+        label: "独立临时目录".into(),
+        system: false,
     }
-    let windows = std::env::var("SystemRoot")?;
-    let target = path.to_string_lossy().replace('/', "\\").to_lowercase();
-    let system = windows.to_lowercase();
-    for volume in wccs_inventory::volumes().entries {
-        if volume.drive_type != 3 {
-            continue;
-        }
-        let mounts = volume
-            .mount_paths
-            .value()
-            .ok_or("recovery_volume_unknown")?;
-        if mounts
-            .iter()
-            .any(|mount| target.starts_with(&mount.to_lowercase()))
-        {
-            let id = volume.identity.value().ok_or("recovery_volume_unknown")?;
-            return Ok(Volume {
-                guid: volume.volume_guid_path,
-                serial: id.serial_number.clone(),
-                label: id.label.clone(),
-                system: mounts.iter().any(|m| system.starts_with(&m.to_lowercase())),
-            });
-        }
-    }
-    Err("recovery_volume_unknown".into())
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,17 +65,15 @@ fn target(
     command: &Command,
     options: &Options,
     simulation: bool,
-) -> Result<PathBuf> {
-    let target = PathBuf::from(&options.target);
-    let _guard = file_transaction::guard_directory(&target, false)?;
+) -> Result<(Destination, Volume)> {
+    let target = Destination::open(Path::new(&options.target))?;
     if simulation {
         if options.scope != "workspace"
-            || target.canonicalize()?
-                != identity.with_extension("recovery-target").canonicalize()?
+            || !target.matches_directory(&identity.with_extension("recovery-target"))?
         {
             return Err("recovery_simulation_target_mismatch".into());
         }
-        return Ok(target);
+        return Ok((target, simulation_volume()));
     }
     if !wccs_session::ipc::is_system()? {
         return Err("recovery_requires_system".into());
@@ -108,13 +83,15 @@ fn target(
         &command.device_id,
         ["clean", "reboot"].contains(&options.action.as_str()),
     )?;
+    let system = PathBuf::from(std::env::var_os("SystemRoot").ok_or("recovery_path_invalid")?);
+    let volume = target.volume(&system)?;
     if options.scope == "workspace" {
-        if target.canonicalize()? != work.canonicalize()? || target.parent().is_none() {
+        if !target.matches_directory(&work)? || target.path.parent().is_none() {
             return Err("recovery_workspace_mismatch".into());
         }
     } else if !wccs_protocol::recovery::deployment_volume(&options.target)
-        || target.parent().is_some()
-        || volume(&target, false)?.system
+        || target.path.parent().is_some()
+        || volume.system
     {
         return Err("recovery_system_volume_rejected".into());
     }
@@ -123,42 +100,45 @@ fn target(
             .map_err(|_| "recovery_volume_not_provisioned")?;
         let policy: DeploymentVolume =
             serde_json::from_slice(&policy).map_err(|_| "recovery_volume_policy_invalid")?;
-        if !policy.permits(&command.device_id, &volume(&target, false)?) {
+        if !policy.permits(&command.device_id, &volume) {
             return Err("recovery_volume_identity_mismatch".into());
         }
     }
-    let canonical = target.canonicalize()?;
-    for protected in [
-        identity.to_path_buf(),
-        std::env::current_exe()?,
-        PathBuf::from(std::env::var("SystemRoot")?),
-    ] {
-        if protected.canonicalize()?.starts_with(&canonical) {
-            return Err("recovery_protected_path".into());
-        }
-    }
-    Ok(target)
+    let programs = ["ProgramFiles", "ProgramFiles(x86)"].map(|key| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .ok_or("recovery_path_invalid")
+    });
+    let [native, x86] = programs;
+    target.check_protected(
+        identity,
+        &std::env::current_exe()?,
+        &system,
+        &[native?, x86?],
+    )?;
+    Ok((target, volume))
 }
 fn excluded(options: &Options, relative: &str) -> bool {
     options.scope == "volume"
         && ["$recycle.bin", "system volume information"].contains(&relative.to_lowercase().as_str())
 }
 fn scan(
-    root: &Path,
+    destination: &Destination,
     options: &Options,
-    simulation: bool,
+    volume: &Volume,
     deleting: bool,
     authorized: &mut impl FnMut() -> bool,
 ) -> Result<OpenTree> {
+    let root = &destination.path;
     let mut tree = OpenTree {
         manifest: Manifest {
             target: options.target.clone(),
-            volume: volume(root, simulation)?,
+            volume: volume.clone(),
             files: vec![],
             directories: vec![],
         },
         files: vec![],
-        guards: file_transaction::guard_directory(root, false)?,
+        guards: Vec::new(),
     };
     let mut pending = vec![root.to_path_buf()];
     let mut total = 0u64;
@@ -170,6 +150,11 @@ fn scan(
         .limits
         .as_ref()
         .map_or(MAX_BYTES, |limits| limits.archive_bytes);
+    let directory_use = if deleting {
+        file_transaction::DirectoryUse::Clean
+    } else {
+        file_transaction::DirectoryUse::Inspect
+    };
     while let Some(directory) = pending.pop() {
         if !authorized() {
             return Err("recovery_authorization_ended".into());
@@ -195,12 +180,8 @@ fn scan(
                 return Err("recovery_capacity_exceeded".into());
             }
             if metadata.is_dir() {
-                // Ancestors are already retained. Keep one additional guard for this directory.
-                tree.guards.push(
-                    file_transaction::guard_directory(&path, false)?
-                        .pop()
-                        .ok_or("recovery_path_invalid")?,
-                );
+                tree.guards
+                    .push(file_transaction::guard_component(&path, directory_use)?);
                 tree.manifest.directories.push(relative);
                 pending.push(path);
                 continue;
@@ -210,17 +191,12 @@ fn scan(
                 .share_mode(1)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
                 .open(&path)?;
-            let metadata = file.metadata()?;
+            let size = file_transaction::regular_length(&file)?;
             let collect = options.limits.is_none() || options.collects(&relative);
             if collect {
                 total = total
-                    .checked_add(metadata.len())
+                    .checked_add(size)
                     .ok_or("recovery_capacity_exceeded")?;
-            }
-            if !metadata.is_file()
-                || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
-            {
-                return Err("target_reparse_point".into());
             }
             if total > archive_limit {
                 return Err("recovery_capacity_exceeded".into());
@@ -228,7 +204,7 @@ fn scan(
             use sha2::{Digest, Sha256};
             let mut digest = Sha256::new();
             let mut hashes = vec![];
-            let mut remaining = metadata.len();
+            let mut remaining = size;
             while remaining > 0 {
                 if !authorized() {
                     return Err("recovery_authorization_ended".into());
@@ -243,7 +219,7 @@ fn scan(
             }
             tree.manifest.files.push(File {
                 path: relative,
-                size: metadata.len(),
+                size,
                 sha256: format!("{:x}", digest.finalize()),
                 hashes,
             });
@@ -273,12 +249,15 @@ fn archive_request(
         if !authorized() {
             return Err("recovery_authorization_ended".into());
         }
-        let response = request
+        let response = match request
             .try_clone()
             .ok_or("recovery_request_invalid")?
             .send()
             .and_then(|response| response.error_for_status())
-            .and_then(|response| response.json());
+        {
+            Ok(response) => response.require_success()?.json(),
+            Err(error) => Err(error),
+        };
         match response {
             Ok(value) => return Ok(value),
             Err(error)
@@ -287,7 +266,7 @@ fn archive_request(
                     || error.is_body()
                     || error
                         .status()
-                        .is_some_and(|s| matches!(s.as_u16(), 429 | 502 | 503 | 504)) =>
+                        .is_some_and(|s| matches!(s.as_u16(), 408 | 429 | 502 | 503 | 504)) =>
             {
                 std::thread::sleep(delay);
                 delay = (delay * 2).min(std::time::Duration::from_secs(2));
@@ -302,6 +281,7 @@ pub fn execute(
     command: &Command,
     transfer: Transfer<'_>,
     simulation: bool,
+    inspection_root: &mut Option<String>,
     mut authorized: impl FnMut() -> bool,
 ) -> Result<(&'static str, Manifest)> {
     let Template::Recovery { options } = &command.template else {
@@ -310,15 +290,34 @@ pub fn execute(
     if !options.valid() {
         return Err("recovery_options_invalid".into());
     }
-    let root = target(identity, command, options, simulation)?;
+    if options.action != "inspect"
+        && !command
+            .recovery
+            .as_ref()
+            .is_some_and(|s| s.manifest.valid_for(options))
+    {
+        return Err("recovery_snapshot_invalid".into());
+    }
+    let (mut root, volume) = target(identity, command, options, simulation)?;
+    let current_root = root.identity()?;
+    if options.action != "inspect" {
+        match inspection_root {
+            None => return Err("recovery_inspection_required".into()),
+            Some(expected) if expected != &current_root => {
+                return Err("recovery_root_changed".into());
+            }
+            Some(_) => {}
+        }
+    }
     let mut tree = scan(
         &root,
         options,
-        simulation,
+        &volume,
         options.action == "clean",
         &mut authorized,
     )?;
     if options.action == "inspect" {
+        *inspection_root = Some(current_root);
         return Ok(("recovery_inspected", tree.manifest));
     }
     let expected = &command
@@ -336,7 +335,9 @@ pub fn execute(
         if !authorized() {
             return Err("recovery_authorization_ended".into());
         }
-        if !simulation {
+        if simulation {
+            root.retain_root_for_simulated_reboot();
+        } else {
             reboot_boot_marker(true)?;
             crate::local_state::persist(
                 &identity.with_extension("requested-reboot"),
@@ -420,38 +421,24 @@ pub fn execute(
     {
         return Err("recovery_cleanup_unapproved".into());
     }
-    for file in tree.files.drain(..) {
+    // Parents were opened before children. Close each child after marking it for deletion.
+    for entry in tree.files.drain(..).chain(tree.guards.drain(..).rev()) {
         if !authorized() {
             return Err("recovery_authorization_ended".into());
         }
         let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-        // SAFETY: this exact file was opened with DELETE, without following reparse points,
-        // and denies writers/renames. The borrowed handle and fixed-size buffer stay live.
+        // SAFETY: this is the same file or directory scanned with DELETE access. The handle
+        // and disposition buffer remain live until the synchronous call returns.
         unsafe {
             SetFileInformationByHandle(
-                HANDLE(file.as_raw_handle()),
+                HANDLE(entry.as_raw_handle()),
                 FileDispositionInfo,
                 (&disposition as *const FILE_DISPOSITION_INFO).cast(),
                 size_of::<FILE_DISPOSITION_INFO>() as u32,
             )?;
         }
     }
-    drop(tree.guards);
-    let mut directories = tree.manifest.directories.clone();
-    directories.sort_by_key(|p| std::cmp::Reverse(p.split('/').count()));
-    for relative in directories {
-        if !authorized() {
-            return Err("recovery_authorization_ended".into());
-        }
-        let path = root.join(relative);
-        let _parents = file_transaction::guard_directory(
-            path.parent().ok_or("recovery_path_invalid")?,
-            false,
-        )?;
-        // remove_dir only removes an empty directory or the junction itself. It never traverses it.
-        fs::remove_dir(path)?;
-    }
-    let remaining = scan(&root, options, simulation, false, &mut authorized)?;
+    let remaining = scan(&root, options, &volume, false, &mut authorized)?;
     if !remaining.manifest.files.is_empty() || !remaining.manifest.directories.is_empty() {
         return Err("recovery_target_changed".into());
     }
@@ -527,6 +514,66 @@ fn request_reboot(identity: &Path, job: &str, simulation: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn scan_fixture(
+        root: &Path,
+        options: &Options,
+        deleting: bool,
+        authorized: &mut impl FnMut() -> bool,
+    ) -> Result<OpenTree> {
+        scan(
+            &Destination::open(root)?,
+            options,
+            &simulation_volume(),
+            deleting,
+            authorized,
+        )
+    }
+    #[test]
+    fn archive_timeout_retries_the_same_chunk_with_current_authority() -> Result<()> {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/chunk", listener.local_addr()?);
+        let chunk = b"synthetic archive data";
+        let peer = std::thread::spawn(move || -> Result<()> {
+            for status in [408, 200] {
+                let (mut socket, _) = listener.accept()?;
+                socket.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                reader.read_line(&mut line)?;
+                assert_eq!(line, "POST /chunk HTTP/1.1\r\n");
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut received = vec![0; chunk.len()];
+                reader.read_exact(&mut received)?;
+                assert_eq!(&received[..], chunk);
+                write!(
+                    socket,
+                    "HTTP/1.1 {status} Test\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                )?;
+            }
+            Ok(())
+        });
+        let request = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()?
+            .post(url)
+            .timeout(std::time::Duration::from_secs(2))
+            .body(chunk.as_slice());
+        let mut attempts = 0;
+        let response = archive_request(request, &mut || {
+            attempts += 1;
+            attempts <= 2
+        })?;
+        assert_eq!(response, serde_json::json!({}));
+        assert_eq!(attempts, 2);
+        peer.join().unwrap()
+    }
+
     #[test]
     fn deployed_volume_requires_matching_device_mount_and_identity() {
         let mut policy = DeploymentVolume {
@@ -578,21 +625,21 @@ mod tests {
             previous_request: None,
             confirm_session_end: false,
         };
-        let tree = scan(&root, &options, true, false, &mut || true).unwrap();
+        let tree = scan_fixture(&root, &options, false, &mut || true).unwrap();
         assert_eq!(tree.manifest.directories.len(), 4100);
         assert_eq!(tree.manifest.files[0].size, MAX_BYTES + 1);
         assert!(tree.manifest.files[0].hashes.is_empty());
         assert!(fs::write(root.join("large.bin"), b"changed").is_err());
         drop(tree);
         options.limits = None;
-        assert!(scan(&root, &options, true, false, &mut || true).is_err());
+        assert!(scan_fixture(&root, &options, false, &mut || true).is_err());
         options.limits = Some(wccs_protocol::recovery::Limits {
             max_entries: 5000,
             archive_bytes: MAX_BYTES,
             timeout_seconds: 3600,
         });
         options.extensions = vec!["bin".into()];
-        assert!(scan(&root, &options, true, false, &mut || true).is_err());
+        assert!(scan_fixture(&root, &options, false, &mut || true).is_err());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -616,7 +663,7 @@ mod tests {
             previous_request: Some("archive".into()),
             confirm_session_end: true,
         };
-        let manifest = scan(&root, &options, true, false, &mut || true)
+        let manifest = scan_fixture(&root, &options, false, &mut || true)
             .unwrap()
             .manifest;
         let command:Command=serde_json::from_value(serde_json::json!({"schema_version":1,"job_id":"job","request_id":"request","device_id":"device","generation":1,"device_version":1,"address_version":1,"session_key":"session","instance_id":"instance","expires_at":100,"template":{"operation":"recovery","options":options},"recovery":{"inspection_job":"inspection","archive_job":"archive","manifest":manifest},"identity":{"contest_id":"test","contest_name":"test","contest_version":1,"participant_id":"participant","name":"test","school":"school","seat_id":"seat","seat_label":"1","room_id":"room","room_version":1}})).unwrap();
@@ -626,9 +673,10 @@ mod tests {
             server: "http://127.0.0.1:1",
             credential: "synthetic",
         };
+        let mut inspected = Some(Destination::open(&root).unwrap().identity().unwrap());
         let mut calls = 0;
         assert!(
-            execute(&identity, &command, transfer, true, || {
+            execute(&identity, &command, transfer, true, &mut inspected, || {
                 calls += 1;
                 calls <= 4
             })
@@ -636,10 +684,64 @@ mod tests {
         );
         assert!(!root.join("a.cpp").exists());
         assert_eq!(fs::read(root.join("b.cpp")).unwrap(), b"b");
-        let remaining = scan(&root, &options, true, false, &mut || true)
+        let remaining = scan_fixture(&root, &options, false, &mut || true)
             .unwrap()
             .manifest;
         assert_eq!(remaining.files.len(), 1);
+        let nested = root.join("parent/child");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("contest.cpp"), b"contest").unwrap();
+        let mut command = command;
+        command.recovery.as_mut().unwrap().manifest =
+            scan_fixture(&root, &options, false, &mut || true)
+                .unwrap()
+                .manifest;
+        let transfer = Transfer {
+            client: &client,
+            server: "http://127.0.0.1:1",
+            credential: "synthetic",
+        };
+        let (receipt, _) =
+            execute(&identity, &command, transfer, true, &mut inspected, || true).unwrap();
+        assert_eq!(receipt, "cleanup_complete");
+        assert!(root.is_dir());
+        assert!(fs::read_dir(&root).unwrap().next().is_none());
+        if let Template::Recovery { options } = &mut command.template {
+            options.action = "reboot".into();
+        }
+        let transfer = || Transfer {
+            client: &client,
+            server: "http://127.0.0.1:1",
+            credential: "synthetic",
+        };
+        let previous = directory.join("inspected");
+        fs::rename(&root, &previous).unwrap();
+        fs::create_dir(&root).unwrap();
+        let mut missing = None;
+        for (binding, expected) in [
+            (&mut inspected, "recovery_root_changed"),
+            (&mut missing, "recovery_inspection_required"),
+        ] {
+            let error = execute(&identity, &command, transfer(), true, binding, || {
+                panic!("the directory binding must be checked before scanning")
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            assert!(!identity.with_extension("reboot-simulation.json").exists());
+        }
+        fs::remove_dir(&root).unwrap();
+        fs::rename(&previous, &root).unwrap();
+        let (receipt, _) = execute(
+            &identity,
+            &command,
+            transfer(),
+            true,
+            &mut inspected,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(receipt, "reboot_requested");
+        assert!(identity.with_extension("reboot-simulation.json").is_file());
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -660,7 +762,7 @@ mod tests {
             previous_request: None,
             confirm_session_end: false,
         };
-        let tree = scan(&root, &options, true, false, &mut || true).unwrap();
+        let tree = scan_fixture(&root, &options, false, &mut || true).unwrap();
         assert_eq!(tree.manifest.files.len(), 1);
         assert!(tree.manifest.valid_for(&options));
         assert_eq!(tree.manifest.files[0].path, name);
@@ -671,7 +773,15 @@ mod tests {
         assert!(fs::write(root.join(&name), b"changed").is_err());
         assert!(fs::rename(root.join(&name), root.join("moved.cpp")).is_err());
         drop(tree);
-        assert!(scan(&root, &options, true, false, &mut || false).is_err());
+        assert!(scan_fixture(&root, &options, false, &mut || false).is_err());
+        fs::hard_link(root.join(&name), root.join("second.cpp")).unwrap();
+        for deleting in [false, true] {
+            let error = scan_fixture(&root, &options, deleting, &mut || true)
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), "target_link_count_invalid");
+        }
+        assert_eq!(fs::read(root.join(&name)).unwrap(), b"int main(){}");
         fs::remove_dir_all(&root).unwrap();
     }
 }

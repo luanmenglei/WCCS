@@ -22,6 +22,8 @@ mod health;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+mod http_response;
+#[cfg(windows)]
 mod identity;
 #[cfg(windows)]
 mod local_state;
@@ -87,7 +89,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             login_native::export_image(
                 std::path::Path::new(&args[2]),
-                args[3].clone().into(),
                 std::path::Path::new(&args[4]),
             )
             .map_err(|_| "login_template_export_failed")?;
@@ -180,15 +181,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             let identity: serde_json::Value = serde_json::from_slice(&std::fs::read(&args[2])?)?;
-            let mut native = login_native::Native::open(
+            let mut local = login_native::LocalAccounts::open(
                 &native_config,
                 identity["device_id"].as_str().ok_or("device_missing")?,
-                args[3].clone().into(),
             )
             .map_err(|_| "native_recovery_open_failed")?;
-            native.recover().map_err(|_| "native_recovery_failed")?;
+            let state = local
+                .recover_offline()
+                .map_err(|_| "native_recovery_failed")?;
             policy_recovery.map_err(|_| "waiting_policy_recovery_failed")?;
-            println!("{}", serde_json::to_string(&native.state())?);
+            println!("{}", serde_json::to_string(&state)?);
             return Ok(());
         }
         if args

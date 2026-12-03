@@ -14,7 +14,7 @@ pub struct Manifest {
 }
 impl Manifest {
     pub fn valid(&self) -> bool {
-        crate::valid_id(&self.id)
+        artifact_id(&self.id)
             && filename(&self.name)
             && self.size > 0
             && self.size <= MAX_SIZE
@@ -31,29 +31,14 @@ impl Manifest {
         Some((self.size - index as u64 * CHUNK_SIZE as u64).min(CHUNK_SIZE as u64) as usize)
     }
 }
-pub fn filename(name: &str) -> bool {
-    name.len() <= 180 && !name.eq_ignore_ascii_case(".wccs-owner.json") && windows_component(name)
+pub(crate) fn artifact_id(id: &str) -> bool {
+    crate::valid_id(id) && crate::windows_paths::component(id)
 }
 
-pub(crate) fn windows_component(name: &str) -> bool {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end()
-        .to_ascii_uppercase();
-    !name.is_empty()
-        && name.encode_utf16().count() <= 255
-        && !name.ends_with(['.', ' '])
-        && !name
-            .chars()
-            .any(|c| c.is_control() || "\\/:*?\"<>|".contains(c))
-        && ![
-            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-            "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
-        ]
-        .contains(&stem.as_str())
+pub fn filename(name: &str) -> bool {
+    name.len() <= 180
+        && !name.eq_ignore_ascii_case(".wccs-owner.json")
+        && crate::windows_paths::component(name)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -79,18 +64,20 @@ pub struct Progress {
 impl Progress {
     pub fn valid(&self) -> bool {
         crate::valid_id(&self.job_id)
-            && ["downloading", "ready", "published", "failed"].contains(&self.stage.as_str())
-            && [
-                "chunks_verified",
-                "awaiting_publication",
-                "file_published",
-                "transfer_failed",
-                "target_changed",
-                "target_reparse_point",
-                "file_conflict",
-                "cache_corrupt",
-            ]
-            .contains(&self.detail.as_str())
+            && matches!(
+                (self.stage.as_str(), self.detail.as_str()),
+                ("downloading", "chunks_verified")
+                    | ("ready", "awaiting_publication")
+                    | ("published", "file_published")
+                    | (
+                        "failed",
+                        "transfer_failed"
+                            | "target_changed"
+                            | "target_reparse_point"
+                            | "file_conflict"
+                            | "cache_corrupt"
+                    )
+            )
             && self.verified_chunks <= (MAX_SIZE / CHUNK_SIZE as u64) as usize
     }
 }

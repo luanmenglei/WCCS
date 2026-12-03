@@ -426,6 +426,9 @@ impl Simulator {
 }
 
 pub trait Runtime {
+    fn poll_channel_loss(&mut self) -> bool {
+        false
+    }
     fn state(&self) -> AccountState;
     fn recover(&mut self) -> Result<()>;
     fn accept(&mut self, command: &Command) -> Result<()>;
@@ -446,6 +449,9 @@ impl Runtime for Simulator {
     }
 }
 impl Runtime for crate::login_native::Native {
+    fn poll_channel_loss(&mut self) -> bool {
+        Self::poll_channel_loss(self)
+    }
     fn state(&self) -> AccountState {
         Self::state(self)
     }

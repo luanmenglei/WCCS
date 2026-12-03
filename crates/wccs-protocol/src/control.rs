@@ -54,7 +54,7 @@ impl DesktopFiles {
                         && names.insert(name.to_lowercase())
                 })
             && self.materials.iter().all(|f| {
-                crate::valid_id(&f.id)
+                crate::distribution::artifact_id(&f.id)
                     && (1..=crate::distribution::MAX_SIZE).contains(&f.size)
                     && f.chunks_digest.len() == 64
                     && f.chunks_digest.bytes().all(|b| b.is_ascii_hexdigit())

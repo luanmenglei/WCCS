@@ -102,6 +102,9 @@ impl AccountState {
         if action == "restore_teaching" {
             return None;
         }
+        if self.detail == "native_adapter_unavailable" {
+            return Some("login_unavailable");
+        }
         if self.phase != "teaching" {
             return Some("recovery_required");
         }
@@ -126,6 +129,7 @@ impl AccountState {
     }
     pub fn login_complete(&self) -> bool {
         self.valid()
+            && self.detail != "native_adapter_unavailable"
             && self
                 .policy
                 .as_ref()
@@ -164,6 +168,7 @@ mod tests {
     fn native_preparation_can_recheck_repaired_tool_paths() {
         let mut state = AccountState::unavailable();
         state.adapter = "windows_test".into();
+        state.detail = "standby".into();
         state.account = "owned".into();
         state.session = "none".into();
         state.recovery_ready = true;

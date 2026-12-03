@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use wccs_protocol::{
     control::{Actual, CONTROL_VERSION, Command, IpcRequest},
@@ -60,15 +61,15 @@ fn image_identity_lock(identity: &Path) -> Result<fs::File> {
         .open(identity.with_extension("lock"))?)
 }
 
-pub fn export_image(identity: &Path, executable: PathBuf, output: &Path) -> Result<()> {
+pub fn export_image(identity: &Path, output: &Path) -> Result<()> {
     let _lock = image_identity_lock(identity)?;
     let device: crate::identity::Identity = serde_json::from_slice(&fs::read(identity)?)?;
-    let mut native = Native::open(
+    let mut native = LocalAccounts::open(
         &identity.with_extension("login-native.json"),
         &device.device_id,
-        executable,
     )?;
     native.recover()?;
+    native.reconcile_account_creation()?;
     native.check_recovery()?;
     native.check_tools(&native.journal.prepared_tool_paths)?;
     if !native.journal.desktop_prepared {
@@ -187,7 +188,7 @@ pub struct Config {
     recovery_sid: String,
     work_directory: PathBuf,
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Journal {
     schema: u32,
@@ -210,19 +211,69 @@ struct Journal {
     #[serde(default)]
     prepared_tool_paths: Vec<String>,
 }
-pub struct Native {
+pub(crate) struct LocalAccounts {
     config: Config,
     directory: PathBuf,
     journal: Journal,
     _lock: fs::File,
-    broker: Broker,
+    recovery_ready: bool,
+    tools_ready: bool,
+}
+
+struct Channels {
+    login: Broker,
     power: crate::power::Broker,
+}
+
+impl Channels {
+    fn is_running(&self) -> bool {
+        self.login.is_running() && self.power.is_running()
+    }
+
+    fn revoke(&self) -> Result<()> {
+        self.login.revoke();
+        self.power.set_account(None)
+    }
+
+    fn start() -> Result<Self> {
+        Ok(Self {
+            login: Broker::start()?,
+            power: crate::power::Broker::start()?,
+        })
+    }
+}
+
+enum ChannelState<T> {
+    Waiting(Instant),
+    Ready(T),
+}
+
+impl<T> ChannelState<T> {
+    fn retry(&mut self, now: Instant, start: impl FnOnce() -> Result<T>) {
+        if matches!(self, Self::Waiting(next) if now >= *next) {
+            *self = match start() {
+                Ok(channels) => Self::Ready(channels),
+                Err(_) => Self::Waiting(now + Duration::from_secs(5)),
+            };
+        }
+    }
+
+    fn ready(&self) -> Option<&T> {
+        match self {
+            Self::Ready(channels) => Some(channels),
+            Self::Waiting(_) => None,
+        }
+    }
+}
+
+pub struct Native {
+    local: LocalAccounts,
+    channels: ChannelState<Channels>,
+    recovery_pending: bool,
     probe: Option<Child>,
     probe_requested: bool,
     executable: PathBuf,
     stage_started: u64,
-    recovery_ready: bool,
-    tools_ready: bool,
 }
 fn persist(path: &Path, value: &impl Serialize) -> Result<()> {
     crate::local_state::persist(path, &serde_json::to_vec_pretty(value)?)
@@ -280,19 +331,47 @@ pub fn recovery_target(identity: &Path, device: &str, teaching: bool) -> Result<
     Ok(config.work_directory)
 }
 
-pub fn maintenance_account(
-    identity_path: &Path,
+#[derive(Clone, Copy)]
+enum AccountUse {
+    Maintenance,
+    DesktopRollback,
+}
+
+impl AccountUse {
+    fn permits(self, journal: &Journal, config: &Config, device: &str) -> bool {
+        journal.schema == 1
+            && journal.device == device
+            && journal.machine_guid == config.machine_guid
+            && !journal.creating_account
+            && match self {
+                Self::Maintenance => journal.phase == "controlled",
+                Self::DesktopRollback => {
+                    journal.phase == "teaching"
+                        && journal.original_flags.is_none()
+                        && journal.session_key.is_none()
+                }
+            }
+    }
+}
+
+pub fn maintenance_account(identity: &Path, device: &str) -> Result<(PathBuf, platform::Handle)> {
+    provisioned_account(identity, device, AccountUse::Maintenance)
+}
+
+pub(super) fn desktop_rollback_account(identity: &Path, device: &str) -> Result<platform::Handle> {
+    Ok(provisioned_account(identity, device, AccountUse::DesktopRollback)?.1)
+}
+
+fn provisioned_account(
+    identity: &Path,
     device: &str,
+    purpose: AccountUse,
 ) -> Result<(PathBuf, platform::Handle)> {
-    let path = identity_path.with_extension("login-native.json");
+    let path = identity.with_extension("login-native.json");
     let config = config(&path)?;
     let state = path.with_extension("state");
     let journal: Journal = serde_json::from_slice(&fs::read(state.join("journal.json"))?)?;
-    if journal.device != device
-        || journal.machine_guid != config.machine_guid
-        || journal.creating_account
-        || journal.phase != "controlled"
-    {
+    if !purpose.permits(&journal, &config, device) {
         return Err("maintenance_identity_changed".into());
     }
     let user = platform::user(&config.account_name)?.ok_or("contest_account_missing")?;
@@ -354,8 +433,8 @@ pub fn provision(path: &Path, secret_path: &Path) -> Result<()> {
     platform::protect(&directory.join("recovery.dpapi"), &secret)?;
     Ok(())
 }
-impl Native {
-    pub fn open(path: &Path, device: &str, executable: PathBuf) -> Result<Self> {
+impl LocalAccounts {
+    pub(crate) fn open(path: &Path, device: &str) -> Result<Self> {
         let config = config(path)?;
         let directory = path.with_extension("state");
         fs::create_dir_all(&directory)?;
@@ -402,34 +481,34 @@ impl Native {
         {
             return Err("native_record_mismatch".into());
         }
-        let broker = Broker::start()?;
-        let mut result = Self {
+        Ok(Self {
             config,
             directory,
             journal,
             _lock: lock,
-            broker,
-            power: crate::power::Broker::start()?,
-            probe: None,
-            probe_requested: false,
-            executable,
-            stage_started: 0,
             recovery_ready: false,
             tools_ready: false,
-        };
-        let _ = result.recover();
-        result.reconcile_account_creation()?;
-        result.recovery_ready = result.check_recovery().is_ok();
-        let paths = result
+        })
+    }
+    fn refresh_readiness(&mut self) -> Result<()> {
+        self.reconcile_account_creation()?;
+        self.recovery_ready = self.check_recovery().is_ok();
+        let paths = self
             .journal
             .command
             .as_ref()
             .and_then(|c| c.login.as_ref())
-            .map_or(result.journal.prepared_tool_paths.as_slice(), |plan| {
+            .map_or(self.journal.prepared_tool_paths.as_slice(), |plan| {
                 plan.tool_paths.as_slice()
             });
-        result.tools_ready = result.check_tools(paths).is_ok();
-        Ok(result)
+        self.tools_ready = self.check_tools(paths).is_ok();
+        Ok(())
+    }
+
+    pub(crate) fn recover_offline(&mut self) -> Result<AccountState> {
+        self.recover()?;
+        self.refresh_readiness()?;
+        Ok(self.state())
     }
     fn persist(&mut self) -> Result<()> {
         self.journal.revision += 1;
@@ -519,8 +598,162 @@ impl Native {
             detail: self.journal.detail.clone(),
         }
     }
+    fn recover(&mut self) -> Result<()> {
+        let policy = crate::contest_policy::recover(&self.directory.join("contest-policy.json"));
+        self.restore(policy, restore_teaching_flags)
+    }
+
+    fn save_recovery(&mut self, change: impl FnOnce(&mut Journal)) -> Result<()> {
+        let mut next = self.journal.clone();
+        change(&mut next);
+        next.revision += 1;
+        persist(&self.directory.join("journal.json"), &next)?;
+        self.journal = next;
+        Ok(())
+    }
+
+    fn restore(
+        &mut self,
+        policy: Result<()>,
+        flags: impl FnOnce(&Config, &Journal) -> Result<()>,
+    ) -> Result<()> {
+        if self.journal.phase == "teaching"
+            && self.journal.original_flags.is_none()
+            && self.journal.session_key.is_none()
+        {
+            return policy;
+        }
+        // The original flags and SID were journaled before applying the restriction.
+        // A failed progress write must not prevent an attempt to restore that known original.
+        let _ = self.save_recovery(|journal| journal.phase = "recovering".into());
+        let restored = flags(&self.config, &self.journal).and(policy);
+        if let Err(error) = restored {
+            self.save_recovery(|journal| {
+                journal.phase = "recovery_failed".into();
+                journal.detail = "recovery_conflict".into();
+            })?;
+            return Err(error);
+        }
+        // Only a successful final write publishes teaching state, even on an in-process retry.
+        self.save_recovery(|journal| {
+            journal.original_flags = None;
+            journal.phase = "teaching".into();
+            journal.detail = "restored".into();
+            journal.session_key = None;
+        })
+    }
+}
+
+fn restore_teaching_flags(config: &Config, journal: &Journal) -> Result<()> {
+    if platform::machine_guid()? != journal.machine_guid {
+        return Err("native_restore_machine_changed".into());
+    }
+    if let Some(original) = journal.original_flags {
+        let current = platform::user(&config.teaching_name)?.ok_or("teaching_account_missing")?;
+        if current.sid != journal.teaching_sid {
+            return Err("teaching_sid_changed".into());
+        }
+        if current.flags != original {
+            platform::set_flags(
+                &config.teaching_name,
+                &current.sid,
+                original | DISABLED,
+                original,
+            )?;
+            let confirmed =
+                platform::user(&config.teaching_name)?.ok_or("teaching_account_missing")?;
+            if confirmed.sid != journal.teaching_sid || confirmed.flags != original {
+                return Err("teaching_restore_unconfirmed".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Native {
+    pub fn open(path: &Path, device: &str, executable: PathBuf) -> Result<Self> {
+        Self::start(
+            LocalAccounts::open(path, device)?,
+            executable,
+            Channels::start,
+        )
+    }
+
+    fn start(
+        mut local: LocalAccounts,
+        executable: PathBuf,
+        start: impl FnOnce() -> Result<Channels>,
+    ) -> Result<Self> {
+        let recovery_pending = local.recover().is_err();
+        local.refresh_readiness()?;
+        let now = Instant::now();
+        let mut native = Self {
+            local,
+            channels: ChannelState::Waiting(now),
+            recovery_pending,
+            probe: None,
+            probe_requested: false,
+            executable,
+            stage_started: 0,
+        };
+        native.retry_channels(now, start);
+        Ok(native)
+    }
+
+    fn retry_channels(&mut self, now: Instant, start: impl FnOnce() -> Result<Channels>) {
+        if self.recovery_pending || self.local.journal.phase != "teaching" {
+            return;
+        }
+        self.channels.retry(now, || {
+            let channels = start()?;
+            channels
+                .power
+                .set_account(self.local.journal.account_sid.as_deref())?;
+            Ok(channels)
+        });
+    }
+
+    fn live_channels(&self) -> Option<&Channels> {
+        self.channels
+            .ready()
+            .filter(|channels| channels.is_running())
+    }
+
+    pub fn poll_channel_loss(&mut self) -> bool {
+        self.retry_channels(Instant::now(), Channels::start);
+        if let Some(channels) = self
+            .channels
+            .ready()
+            .filter(|channels| !channels.is_running())
+        {
+            // A poisoned power lock already denies requests. Recovery must still release the session.
+            let _ = channels.revoke();
+            return true;
+        }
+        false
+    }
+
+    pub fn state(&self) -> AccountState {
+        let mut state = self.local.state();
+        if self.recovery_pending {
+            state.phase = "recovery_failed".into();
+            state.detail = "recovery_conflict".into();
+            state.desktop_confirmed = false;
+        } else if self.live_channels().is_none() {
+            state.detail = "native_adapter_unavailable".into();
+            state.desktop_confirmed = false;
+            // Older servers use this field to fence login preparation.
+            state.recovery_ready = false;
+        }
+        state
+    }
     pub fn accept(&mut self, command: &Command) -> Result<()> {
-        if self.journal.command.as_ref() == Some(command) {
+        if command.action != "restore_teaching"
+            && (self.live_channels().is_none() || self.recovery_pending)
+        {
+            return Err("native_login_unavailable".into());
+        }
+        if self.local.journal.command.as_ref() == Some(command) {
             return Ok(());
         }
         let plan = command.login.as_ref().ok_or("native_login_plan_missing")?;
@@ -531,8 +764,8 @@ impl Native {
             return Err("contest_policy_session_confirmation_required".into());
         }
         if !crate::login::sequence_is_new(
-            self.journal.command.as_ref(),
-            self.journal.sequence,
+            self.local.journal.command.as_ref(),
+            self.local.journal.sequence,
             command,
         ) || self.state() != plan.snapshot
             || self
@@ -542,48 +775,55 @@ impl Native {
         {
             return Err("native_login_preview_changed".into());
         }
-        self.power.set_account(None)?;
-        self.journal.sequence = command.sequence;
-        self.journal.command = Some(command.clone());
-        self.journal.phase = if command.action == "restore_teaching" {
+        if let Some(channels) = self.live_channels() {
+            channels.power.set_account(None)?;
+        }
+        self.local.journal.sequence = command.sequence;
+        self.local.journal.command = Some(command.clone());
+        self.local.journal.phase = if command.action == "restore_teaching" {
             "recovering"
         } else {
             "preparing"
         }
         .into();
-        self.journal.detail = "prepared".into();
-        self.journal.step = 0;
+        self.local.journal.detail = "prepared".into();
+        self.local.journal.step = 0;
         self.stage_started = crate::service::monotonic_ms();
-        self.persist()
+        self.local.persist()
     }
     pub fn advance(&mut self, command: &Command, clock: u64) -> Result<bool> {
-        if self.journal.command.as_ref() != Some(command) {
+        if self.local.journal.command.as_ref() != Some(command) {
             return Err("native_login_operation_mismatch".into());
         }
         if command.action == "restore_teaching" {
             self.recover()?;
             return Ok(true);
         }
-        if !["preparing", "login_pending"].contains(&self.journal.phase.as_str()) {
+        let channels = self
+            .channels
+            .ready()
+            .filter(|channels| channels.is_running())
+            .ok_or("native_login_unavailable")?;
+        if !["preparing", "login_pending"].contains(&self.local.journal.phase.as_str()) {
             return Err("native_login_authority_revoked".into());
         }
         if clock.saturating_sub(self.stage_started) > 120_000 {
             return Err("native_login_timeout".into());
         }
-        match self.journal.step {
+        match self.local.journal.step {
             0 => {
-                self.check_recovery()?;
-                self.recovery_ready = true;
-                self.reconcile_account_creation()?;
-                let existing = platform::user(&self.config.account_name)?;
+                self.local.check_recovery()?;
+                self.local.recovery_ready = true;
+                self.local.reconcile_account_creation()?;
+                let existing = platform::user(&self.local.config.account_name)?;
                 if existing.is_none() {
-                    if self.journal.account_sid.is_some() {
+                    if self.local.journal.account_sid.is_some() {
                         return Err("owned_account_missing".into());
                     }
-                    self.journal.creating_account = true;
-                    self.persist()?;
+                    self.local.journal.creating_account = true;
+                    self.local.persist()?;
                     // Credential and ownership intent are durable before NetUserAdd.
-                    let secret_path = self.directory.join("contest.dpapi");
+                    let secret_path = self.local.directory.join("contest.dpapi");
                     if !secret_path.exists() {
                         let mut bytes = format!("Aa1!{}", token()).into_bytes();
                         let secret = platform::Secret(
@@ -599,33 +839,34 @@ impl Native {
                     }
                     let secret = platform::unprotect(&secret_path)?;
                     let user = platform::create_user(
-                        &self.config.account_name,
-                        &self.journal.owner,
+                        &self.local.config.account_name,
+                        &self.local.journal.owner,
                         &secret,
                     )?;
-                    self.journal.account_sid = Some(user.sid);
-                    self.journal.creating_account = false;
-                    self.persist()?;
+                    self.local.journal.account_sid = Some(user.sid);
+                    self.local.journal.creating_account = false;
+                    self.local.persist()?;
                 }
                 platform::ensure_users_member(
-                    self.journal
+                    self.local
+                        .journal
                         .account_sid
                         .as_deref()
                         .ok_or("contest_sid_missing")?,
                 )?;
-                self.check_tools(
+                self.local.check_tools(
                     &command
                         .login
                         .as_ref()
                         .ok_or("tool_snapshot_missing")?
                         .tool_paths,
                 )?;
-                self.tools_ready = true;
+                self.local.tools_ready = true;
             }
             1 => {
                 let session = platform::console(
-                    self.journal.account_sid.as_deref(),
-                    &self.journal.teaching_sid,
+                    self.local.journal.account_sid.as_deref(),
+                    &self.local.journal.teaching_sid,
                 )?;
                 if (session.kind == "teaching"
                     || (session.kind == "contest"
@@ -639,7 +880,7 @@ impl Native {
                         .as_ref()
                         .is_some_and(|p| p.confirm_session_end)
                 {
-                    self.persist()?;
+                    self.local.persist()?;
                     platform::logoff(session.id.ok_or("teaching_session_missing")?)?;
                     return Ok(false);
                 }
@@ -648,31 +889,31 @@ impl Native {
                 }
             }
             2 => {
-                self.power.set_account(None)?;
+                channels.power.set_account(None)?;
                 if let Some(restrictions) =
                     command.login.as_ref().and_then(|p| p.restrictions.as_ref())
                 {
                     crate::contest_policy::apply(
-                        &self.directory.join("contest-policy.json"),
+                        &self.local.directory.join("contest-policy.json"),
                         restrictions,
                     )?;
                 }
                 let session = platform::console(
-                    self.journal.account_sid.as_deref(),
-                    &self.journal.teaching_sid,
+                    self.local.journal.account_sid.as_deref(),
+                    &self.local.journal.teaching_sid,
                 )?;
                 if !["none", "contest"].contains(&session.kind.as_str()) {
                     return Err("native_session_changed".into());
                 }
-                let account = platform::user(&self.config.teaching_name)?
+                let account = platform::user(&self.local.config.teaching_name)?
                     .ok_or("teaching_account_missing")?;
-                if account.sid != self.journal.teaching_sid {
+                if account.sid != self.local.journal.teaching_sid {
                     return Err("teaching_account_changed".into());
                 }
-                self.journal.original_flags = Some(account.flags);
-                self.persist()?;
+                self.local.journal.original_flags = Some(account.flags);
+                self.local.persist()?;
                 platform::set_flags(
-                    &self.config.teaching_name,
+                    &self.local.config.teaching_name,
                     &account.sid,
                     account.flags,
                     account.flags | DISABLED,
@@ -680,8 +921,8 @@ impl Native {
             }
             3 => {
                 let current = platform::console(
-                    self.journal.account_sid.as_deref(),
-                    &self.journal.teaching_sid,
+                    self.local.journal.account_sid.as_deref(),
+                    &self.local.journal.teaching_sid,
                 )?;
                 if !["none", "contest"].contains(&current.kind.as_str()) {
                     return Err("native_session_changed".into());
@@ -689,29 +930,30 @@ impl Native {
                 let session = ipc::discover(false).ok();
                 if session
                     .as_ref()
-                    .is_some_and(|s| Some(s.sid()) == self.journal.account_sid.as_deref())
+                    .is_some_and(|s| Some(s.sid()) == self.local.journal.account_sid.as_deref())
                 {
-                    self.journal.step = 4;
+                    self.local.journal.step = 4;
                 } else {
-                    self.broker.issue(Offer {
+                    channels.login.issue(Offer {
                         device: command.device_id.clone(),
                         instance: command.instance_id.clone(),
                         operation: command.command_id.clone(),
-                        username: self.config.account_name.clone(),
+                        username: self.local.config.account_name.clone(),
                         sid: self
+                            .local
                             .journal
                             .account_sid
                             .clone()
                             .ok_or("contest_sid_missing")?,
-                        password: platform::unprotect(&self.directory.join("contest.dpapi"))?,
+                        password: platform::unprotect(&self.local.directory.join("contest.dpapi"))?,
                         deadline: clock + 5_000,
                     })?;
                 }
-                self.journal.phase = "login_pending".into();
-                self.journal.detail = "login_submitted".into();
+                self.local.journal.phase = "login_pending".into();
+                self.local.journal.detail = "login_submitted".into();
             }
             4 => {
-                if !self.broker.consumed(&command.command_id) {
+                if !channels.login.consumed(&command.command_id) {
                     if clock.saturating_sub(self.stage_started) > 20_000 {
                         return Err("native_login_not_consumed".into());
                     }
@@ -720,8 +962,8 @@ impl Native {
             }
             _ => {
                 let current = platform::console(
-                    self.journal.account_sid.as_deref(),
-                    &self.journal.teaching_sid,
+                    self.local.journal.account_sid.as_deref(),
+                    &self.local.journal.teaching_sid,
                 )?;
                 if ["multiple", "rdp", "teaching", "unknown"].contains(&current.kind.as_str()) {
                     return Err("native_session_changed".into());
@@ -729,7 +971,7 @@ impl Native {
                 let Ok(session) = ipc::discover(false) else {
                     return Ok(false);
                 };
-                if Some(session.sid()) != self.journal.account_sid.as_deref() {
+                if Some(session.sid()) != self.local.journal.account_sid.as_deref() {
                     return Err("native_login_sid_mismatch".into());
                 }
                 if self.probe.is_none() {
@@ -747,19 +989,21 @@ impl Native {
                     {
                         return Err("native_desktop_evidence_invalid".into());
                     }
-                    crate::contest_policy::verify(&self.directory.join("contest-policy.json"))?;
-                    self.journal.session_key = Some(session.key);
-                    self.journal.phase = "controlled".into();
-                    self.journal.detail = "desktop_observed".into();
-                    self.journal.desktop_prepared = true;
-                    self.journal.prepared_tool_paths = command
+                    crate::contest_policy::verify(
+                        &self.local.directory.join("contest-policy.json"),
+                    )?;
+                    self.local.journal.session_key = Some(session.key);
+                    self.local.journal.phase = "controlled".into();
+                    self.local.journal.detail = "desktop_observed".into();
+                    self.local.journal.desktop_prepared = true;
+                    self.local.journal.prepared_tool_paths = command
                         .login
                         .as_ref()
                         .ok_or("tool_snapshot_missing")?
                         .tool_paths
                         .clone();
                     self.probe = None;
-                    self.persist()?;
+                    self.local.persist()?;
                     return Ok(true);
                 }
                 let mut probe_command = command.clone();
@@ -769,7 +1013,7 @@ impl Native {
                 probe_command.action = "probe_desktop".into();
                 probe_command.session_key = session.key;
                 probe_command.login.as_mut().unwrap().snapshot.target_sid =
-                    self.journal.account_sid.clone();
+                    self.local.journal.account_sid.clone();
                 probe.pipe.send(&IpcRequest {
                     presentation: None,
                     protocol_version: CONTROL_VERSION,
@@ -780,61 +1024,34 @@ impl Native {
                 return Ok(false);
             }
         }
-        self.journal.step += 1;
-        self.persist()?;
+        self.local.journal.step += 1;
+        self.local.persist()?;
         Ok(false)
     }
     pub fn recover(&mut self) -> Result<()> {
-        self.power.set_account(None)?;
-        let policy_recovery =
-            crate::contest_policy::recover(&self.directory.join("contest-policy.json"));
-        self.broker.revoke();
         self.probe = None;
-        if self.journal.phase == "teaching" && self.journal.original_flags.is_none() {
-            policy_recovery?;
-            return self.power.set_account(self.journal.account_sid.as_deref());
+        let channels = self.channels.ready();
+        let revoked = channels.map_or(Ok(()), Channels::revoke);
+        let restored = self.local.recover();
+        self.recovery_pending = restored.is_err();
+        if channels.is_some_and(|channels| !channels.is_running()) {
+            // Drop both brokers and their authorizations before another pair can be started.
+            self.channels = ChannelState::Waiting(Instant::now() + Duration::from_secs(5));
+            return restored;
         }
-        self.journal.phase = "recovering".into();
-        self.persist()?;
-        let result = (|| -> Result<()> {
-            if platform::machine_guid()? != self.journal.machine_guid {
-                return Err("native_restore_machine_changed".into());
-            }
-            if let Some(original) = self.journal.original_flags {
-                let current = platform::user(&self.config.teaching_name)?
-                    .ok_or("teaching_account_missing")?;
-                if current.sid != self.journal.teaching_sid {
-                    return Err("teaching_sid_changed".into());
-                }
-                if current.flags != original {
-                    platform::set_flags(
-                        &self.config.teaching_name,
-                        &current.sid,
-                        original | DISABLED,
-                        original,
-                    )?;
-                }
-            }
-            Ok(())
-        })()
-        .and(policy_recovery);
-        if result.is_err() {
-            self.journal.phase = "recovery_failed".into();
-            self.journal.detail = "recovery_conflict".into();
-            self.persist()?;
-            return result;
+        restored?;
+        revoked?;
+        if let Some(channels) = channels {
+            channels
+                .power
+                .set_account(self.local.journal.account_sid.as_deref())?;
         }
-        self.journal.original_flags = None;
-        self.journal.phase = "teaching".into();
-        self.journal.detail = "restored".into();
-        self.journal.session_key = None;
-        self.persist()?;
-        self.power.set_account(self.journal.account_sid.as_deref())
+        Ok(())
     }
 }
 
 #[cfg(test)]
-mod image_tests {
+mod tests {
     use super::*;
     use serde_json::json;
 
@@ -849,6 +1066,309 @@ mod image_tests {
             "tool_paths":["C:/Tools/compiler.exe"]})
     }
 
+    // The fixture owns a temporary journal. No real account, policy, or pipe is modified.
+    fn local_fixture() -> Result<LocalAccounts> {
+        let mut template: ImageTemplate = serde_json::from_value(fixture())?;
+        template.config.account_name = "WccsRecoveryFixture".into();
+        template.journal.machine_guid = platform::machine_guid()?;
+        template.config.machine_guid = template.journal.machine_guid.clone();
+        template.journal.phase = "controlled".into();
+        template.journal.session_key = Some("old-session".into());
+        let directory = std::env::temp_dir().join(format!("wccs-local-restore-{}", token()));
+        fs::create_dir(&directory)?;
+        persist(&directory.join("journal.json"), &template.journal)?;
+        let lock = fs::File::create(directory.join("recovery.lock"))?;
+        Ok(LocalAccounts {
+            config: template.config,
+            journal: template.journal,
+            directory,
+            _lock: lock,
+            recovery_ready: false,
+            tools_ready: false,
+        })
+    }
+
+    #[test]
+    fn failed_channel_start_finds_teaching_already_restored_on_disk() -> Result<()> {
+        for failure in ["login_pipe_unavailable", "power_pipe_unavailable"] {
+            let local = local_fixture()?;
+            let root = local.directory.clone();
+            let result = Native::start(local, root.join("unused-session.exe"), || {
+                let saved: Journal = serde_json::from_slice(&fs::read(root.join("journal.json"))?)?;
+                assert_eq!(saved.phase, "teaching");
+                assert!(saved.session_key.is_none());
+                Err(failure.into())
+            });
+            let mut native = result?;
+            let state = native.state();
+            assert!(state.valid());
+            assert_eq!(state.phase, "teaching");
+            assert_eq!(state.detail, "native_adapter_unavailable");
+            assert_eq!(
+                state.skip_reason("prepare_login", false),
+                Some("login_unavailable")
+            );
+            assert_eq!(state.skip_reason("restore_teaching", false), None);
+            native.recover()?;
+            assert!(native.local.journal.command.is_none());
+            drop(native);
+            fs::remove_dir_all(&root)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_channels_reject_old_preparation_and_execute_new_teaching_recovery() -> Result<()>
+    {
+        let local = local_fixture()?;
+        let root = local.directory.clone();
+        let mut native = Native::start(local, root.join("unused-session.exe"), || {
+            Err("login_pipe_unavailable".into())
+        })?;
+        let mut command: Command = serde_json::from_value(json!({
+            "protocol_version":1,"command_id":"previous","request_id":"request","sequence":1,"device_id":"synthetic",
+            "generation":1,"device_version":1,"instance_id":"boot","session_key":"session","action":"prepare_login","expires_at":900,
+            "identity":{"contest_id":"contest","contest_name":"Synthetic","contest_version":1,"participant_id":"person","name":"N","school":"S","seat_id":"seat","seat_label":"1","room_id":"r","room_version":1},
+            "login":{"connection_id":"connection","snapshot":native.state(),"confirm_session_end":false}
+        }))?;
+        native.local.journal.command = Some(command.clone());
+        native.local.journal.sequence = 1;
+        native.local.persist()?;
+        assert_eq!(
+            native.accept(&command).unwrap_err().to_string(),
+            "native_login_unavailable"
+        );
+        assert!(native.advance(&command, 0).is_err());
+        command.action = "restore_teaching".into();
+        command.sequence = 2;
+        command.command_id = "restore".into();
+        command.login.as_mut().unwrap().snapshot = native.state();
+        native.accept(&command)?;
+        assert!(native.advance(&command, 0)?);
+        assert_eq!(native.state().phase, "teaching");
+        assert!(native.channels.ready().is_none());
+        drop(native);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn either_worker_exiting_retires_the_pair_until_teaching_recovery() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::thread;
+
+        fn worker() -> (Arc<AtomicBool>, Arc<AtomicBool>, thread::JoinHandle<()>) {
+            let stop = Arc::new(AtomicBool::new(false));
+            let exit = Arc::new(AtomicBool::new(false));
+            let (stopping, exiting) = (stop.clone(), exit.clone());
+            let thread = thread::spawn(move || {
+                while !stopping.load(Ordering::Acquire) && !exiting.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+            (stop, exit, thread)
+        }
+
+        for lose_login in [true, false] {
+            let local = local_fixture()?;
+            let root = local.directory.clone();
+            let (login_stop, login_exit, login_thread) = worker();
+            let (power_stop, power_exit, power_thread) = worker();
+            let channels = Channels {
+                login: Broker::with_test_worker(login_stop.clone(), login_thread),
+                power: crate::power::Broker::with_test_worker(power_stop.clone(), power_thread),
+            };
+            let mut native =
+                Native::start(local, root.join("unused-session.exe"), || Ok(channels))?;
+            assert!(!native.poll_channel_loss());
+            let channels = native.live_channels().unwrap();
+            channels.login.issue(Offer {
+                device: "synthetic".into(),
+                instance: "test-instance".into(),
+                operation: "test-login".into(),
+                username: "fixture".into(),
+                sid: "synthetic-sid".into(),
+                password: platform::Secret(vec![0]),
+                deadline: u64::MAX,
+            })?;
+            assert!(channels.login.has_offer() && channels.power.has_allowed_account());
+            native.local.journal.phase = "controlled".into();
+            native.local.journal.session_key = Some("retired-session".into());
+            native.local.persist()?;
+            if lose_login { login_exit } else { power_exit }.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !native.poll_channel_loss() {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            let channels = native.channels.ready().unwrap();
+            assert!(!channels.login.has_offer() && !channels.power.has_allowed_account());
+            let state = native.state();
+            assert_eq!(state.detail, "native_adapter_unavailable");
+            assert!(!state.desktop_confirmed && !state.recovery_ready);
+            native.recover()?;
+            assert!(login_stop.load(Ordering::Acquire) && power_stop.load(Ordering::Acquire));
+            assert!(native.channels.ready().is_none());
+            let saved: Journal = serde_json::from_slice(&fs::read(root.join("journal.json"))?)?;
+            assert_eq!(saved.phase, "teaching");
+            assert!(saved.session_key.is_none());
+            assert!(!native.poll_channel_loss());
+            drop(native);
+            fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn channel_retry_uses_monotonic_backoff_and_keeps_a_ready_pair() {
+        let now = Instant::now();
+        let mut slot = ChannelState::Waiting(now);
+        let mut attempts = 0;
+        for offset in [0, 1, 4, 5, 7, 10, 11, 30] {
+            slot.retry(now + Duration::from_secs(offset), || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err("test_pipe_busy".into())
+                } else {
+                    Ok(42)
+                }
+            });
+            assert_eq!(slot.ready(), if offset >= 10 { Some(&42) } else { None });
+        }
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn offline_recovery_reports_state_without_opening_the_service_channels() -> Result<()> {
+        let mut local = local_fixture()?;
+        let report = local.recover_offline()?;
+        assert_eq!(report.phase, "teaching");
+        assert_eq!(report.detail, "restored");
+        assert!(!report.recovery_ready && !report.tools_ready);
+        let root = local.directory.clone();
+        assert!(local.journal.session_key.is_none());
+        drop(local);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_recovery_write_keeps_original_flags_until_final_retry() -> Result<()> {
+        use std::{cell::Cell, os::windows::fs::OpenOptionsExt};
+        for lock_before_progress in [true, false] {
+            let mut local = local_fixture()?;
+            let path = local.directory.join("journal.json");
+            local.journal.original_flags = Some(512);
+            local.persist()?;
+            let lock = || fs::OpenOptions::new().read(true).share_mode(1).open(&path);
+            let mut held = if lock_before_progress {
+                Some(lock()?)
+            } else {
+                None
+            };
+            let restored = Cell::new(false);
+            assert!(
+                local
+                    .restore(Ok(()), |_, record| {
+                        assert_eq!(record.original_flags, Some(512));
+                        restored.set(true);
+                        if held.is_none() {
+                            held = Some(lock()?);
+                        }
+                        Ok(())
+                    })
+                    .is_err()
+            );
+            assert!(restored.get());
+            let disk: Journal = serde_json::from_slice(&fs::read(&path)?)?;
+            assert_ne!(disk.phase, "teaching");
+            assert_eq!(disk.phase, local.journal.phase);
+            assert_eq!(local.journal.original_flags, Some(512));
+            assert_eq!(disk.session_key.as_deref(), Some("old-session"));
+            drop(held);
+            local.restore(Ok(()), |_, record| {
+                assert_eq!(record.original_flags, Some(512));
+                Ok(())
+            })?;
+            let disk: Journal = serde_json::from_slice(&fs::read(&path)?)?;
+            assert_eq!(disk.phase, "teaching");
+            assert!(disk.original_flags.is_none() && disk.session_key.is_none());
+            let root = local.directory.clone();
+            drop(local);
+            fs::remove_dir_all(root)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn policy_conflict_still_attempts_owned_account_restore() -> Result<()> {
+        let mut local = local_fixture()?;
+        local.journal.original_flags = Some(512);
+        local.persist()?;
+        let mut attempted = false;
+        let result = local.restore(
+            Err("contest_policy_restore_conflict".into()),
+            |_, record| {
+                attempted = true;
+                assert_eq!(record.original_flags, Some(512));
+                Ok(())
+            },
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "contest_policy_restore_conflict"
+        );
+        assert!(attempted);
+        let saved: Journal =
+            serde_json::from_slice(&fs::read(local.directory.join("journal.json"))?)?;
+        assert_eq!(saved.phase, "recovery_failed");
+        assert_eq!(saved.original_flags, Some(512));
+        let root = local.directory.clone();
+        drop(local);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_and_maintenance_require_their_own_local_account_phase() {
+        let mut template: ImageTemplate = serde_json::from_value(fixture()).unwrap();
+        template.config.machine_guid = "machine".into();
+        template.journal.machine_guid = "machine".into();
+        let device = "image-template";
+        let valid =
+            |usage: AccountUse, journal: &Journal| usage.permits(journal, &template.config, device);
+        let journal = &mut template.journal;
+        assert!(valid(AccountUse::DesktopRollback, journal));
+        assert!(!valid(AccountUse::Maintenance, journal));
+        journal.phase = "controlled".into();
+        assert!(!valid(AccountUse::DesktopRollback, journal));
+        assert!(valid(AccountUse::Maintenance, journal));
+        journal.phase = "teaching".into();
+        journal.original_flags = Some(512);
+        assert!(!valid(AccountUse::DesktopRollback, journal));
+        journal.original_flags = None;
+        journal.session_key = Some("stale".into());
+        assert!(!valid(AccountUse::DesktopRollback, journal));
+        journal.session_key = None;
+        for (field, value) in [
+            ("phase", json!("recovering")),
+            ("phase", json!("recovery_failed")),
+            ("schema", json!(2)),
+            ("creating_account", json!(true)),
+            ("machine_guid", json!("other")),
+            ("device", json!("other")),
+        ] {
+            let mut changed = serde_json::to_value(&*journal).unwrap();
+            changed[field] = value;
+            assert!(!valid(
+                AccountUse::DesktopRollback,
+                &serde_json::from_value(changed).unwrap()
+            ));
+        }
+    }
     #[test]
     fn image_template_requires_real_desktop_recovery_and_tools() {
         let input = fixture();

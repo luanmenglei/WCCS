@@ -1,4 +1,5 @@
 //! Sampling and upload are isolated from the control renewal thread.
+use crate::http_response::SuccessResponse;
 use crate::{AgentResult as Result, connection, identity::Identity, local_state::persist};
 use serde::Deserialize;
 use std::{
@@ -90,7 +91,7 @@ pub fn worker(path: &Path, instance: &str, stop: Arc<AtomicBool>) {
             {
                 request = request.header("x-wccs-requested-reboot", job);
             }
-            let receipt: serde_json::Value = request.send()?.error_for_status()?.json()?;
+            let receipt: serde_json::Value = request.send()?.require_success()?.json()?;
             if receipt["accepted"] != true
                 || receipt["instance_id"] != instance
                 || receipt["sequence"] != sequence

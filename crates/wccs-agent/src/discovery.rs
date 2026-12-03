@@ -1,5 +1,6 @@
 //! Discovery supplies a transport address. Authentication always uses the installed
 //! site CA and the stable service name, including on requests following a restart.
+use crate::http_response::SuccessResponse;
 use crate::identity::Identity;
 use reqwest::{
     blocking::Client,
@@ -118,8 +119,17 @@ fn verify(path: &Path, candidate: SocketAddr) -> crate::host::Result<()> {
     let response = client
         .get(format!("{ORIGIN}/api/ready"))
         .send()?
-        .error_for_status()?;
-    let body: serde_json::Value = serde_json::from_reader(response.take(1024))?;
+        .require_success()?;
+    verify_ready_body(response)
+}
+
+fn verify_ready_body(response: impl Read) -> crate::host::Result<()> {
+    let mut bytes = Vec::new();
+    response.take(1025).read_to_end(&mut bytes)?;
+    if bytes.len() > 1024 {
+        return Err("site_readiness_response_too_large".into());
+    }
+    let body: serde_json::Value = serde_json::from_slice(&bytes)?;
     if body["service"] != "wccs" || body["ready"] != true {
         return Err("site_controller_not_ready".into());
     }
@@ -183,5 +193,20 @@ pub fn worker(path: PathBuf, stop: Arc<AtomicBool>) {
                 std::thread::sleep(Duration::from_millis(500));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_ready_body;
+
+    #[test]
+    fn readiness_requires_a_complete_bounded_document() {
+        let mut bytes = br#"{"service":"wccs","ready":true}"#.to_vec();
+        bytes.resize(1024, b' ');
+        assert!(verify_ready_body(bytes.as_slice()).is_ok());
+        bytes.push(b' ');
+        assert!(verify_ready_body(bytes.as_slice()).is_err());
+        assert!(verify_ready_body(br#"{"service":"wccs","ready":false}"#.as_slice()).is_err());
     }
 }

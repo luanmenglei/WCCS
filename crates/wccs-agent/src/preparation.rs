@@ -26,10 +26,96 @@ fn step(phase: &str, path: &Path, detail: &str) -> Step {
         detail: detail.into(),
     }
 }
-pub fn journal_path(identity: &Path, job: &str) -> PathBuf {
-    identity
+pub fn journal_path(identity: &Path, job: &str) -> Result<PathBuf> {
+    Ok(identity
         .with_extension("preparation")
-        .join(format!("{job}.json"))
+        .join(files::job_filename(job)?))
+}
+fn package_directory(
+    snapshot: &wccs_protocol::preparation::Snapshot,
+    package: &wccs_protocol::preparation::Package,
+) -> PathBuf {
+    let profile = &snapshot.profile;
+    let directory = Path::new(&profile.script_directory)
+        .join("packages")
+        .join(&package.id)
+        .join(&package.version);
+    if profile.competition.is_some() {
+        directory.join(format!("configuration-{}", snapshot.version))
+    } else {
+        directory
+    }
+}
+
+/// Version 1 did not pin the transaction bytes. Reconstruct its complete output list from the saved command.
+pub(super) fn verify_legacy_outputs(command: &Command, journal: &files::Journal) -> Result<()> {
+    let snapshot = command
+        .preparation
+        .as_ref()
+        .ok_or("original_preparation_snapshot_missing")?;
+    let profile = &snapshot.profile;
+    if !profile.valid() || command.template.profile_version() != Some(snapshot.version) {
+        return Err("preparation_version_mismatch".into());
+    }
+    let desktop = Path::new(&profile.desktop_directory).join("WCCS");
+    let mut targets = Vec::new();
+    match &command.template {
+        Template::PrepareDesktop { .. } => {
+            targets.push(desktop.join(".wccs-owner.json"));
+            for link in &profile.links {
+                let ext = if matches!(link, Link::Website { .. }) {
+                    "url"
+                } else {
+                    "lnk"
+                };
+                targets.push(desktop.join(format!("{}.{ext}", link.name())));
+            }
+            targets.extend(["恢复后关机.lnk", "恢复后重启.lnk"].map(|name| desktop.join(name)));
+        }
+        Template::DeployScripts { .. } => {
+            let root = Path::new(&profile.script_directory);
+            let package = profile.package.as_ref().ok_or("script_package_missing")?;
+            let version = package_directory(snapshot, package);
+            targets.push(root.join(".wccs-owner.json"));
+            targets.extend(package.files.iter().map(|f| version.join(&f.path)));
+            targets.push(version.join("manifest.json"));
+            if profile.competition.is_some() {
+                targets.push(version.join("contest.json"));
+                targets.extend(
+                    [
+                        "contest-launch.ps1",
+                        "compilecpp.cmd",
+                        "submit.cmd",
+                        "contest-terminal.cmd",
+                    ]
+                    .map(|name| root.join(name)),
+                );
+                targets.push(desktop.join(".wccs-owner.json"));
+                targets.push(desktop.join("比赛终端.lnk"));
+            }
+            targets.push(root.join("active.json"));
+        }
+        _ => return Err("preparation_template_required".into()),
+    }
+    if targets.len() != journal.files.len() {
+        return Err("preparation_output_scope_mismatch".into());
+    }
+    for (expected, update) in targets.iter().zip(&journal.files) {
+        if expected.as_os_str() == update.path.as_os_str() {
+            continue;
+        }
+        // Old shortcuts used the account's known-folder spelling after checking its canonical directory.
+        let parent = update.path.parent().ok_or("target_parent_missing")?;
+        let expected_parent = expected.parent().ok_or("target_parent_missing")?;
+        let _actual = files::guard_directory(parent, false)?;
+        let _expected = files::guard_directory(expected_parent, false)?;
+        if expected.file_name() != update.path.file_name()
+            || parent.canonicalize()? != expected_parent.canonicalize()?
+        {
+            return Err("preparation_output_scope_mismatch".into());
+        }
+    }
+    Ok(())
 }
 fn desktop(token: HANDLE) -> Result<PathBuf> {
     known_folder(&FOLDERID_Desktop, Some(token))
@@ -195,6 +281,7 @@ fn shortcut_with_arguments(target: &str, arguments: &str, temporary: &Path) -> R
 pub fn execute(
     identity: &Path,
     command: &Command,
+    bind: impl FnOnce(&files::Journal) -> Result<()>,
     mut authorization: impl FnMut() -> bool,
 ) -> Result<Vec<Step>> {
     let started = std::time::Instant::now();
@@ -241,8 +328,8 @@ pub fn execute(
         }
         return Ok(steps);
     }
-    let directory = identity.with_extension("preparation");
-    fs::create_dir_all(&directory)?;
+    let directory = std::path::absolute(identity.with_extension("preparation"))?;
+    let _journal_guards = files::guard_directory(&directory, true)?;
     let mut updates = Vec::new();
     let completion = match &command.template {
         Template::PrepareDesktop { .. } => {
@@ -325,18 +412,11 @@ pub fn execute(
             let root = Path::new(&profile.script_directory);
             secure_directory(root, account.0)?;
             updates.push(files::owned_root(root, &command.device_id)?);
-            let package_directory = root
-                .join("packages")
-                .join(&package.id)
-                .join(&package.version);
-            let version = if profile.competition.is_some() {
-                package_directory.join(format!("configuration-{}", snapshot.version))
-            } else {
-                package_directory
-            };
+            let version = package_directory(snapshot, package);
             for file in &package.files {
                 let target = version.join(&file.path);
-                if target.exists() && fs::read(&target)? != file.content.as_bytes() {
+                if files::read_file(&target)?.is_some_and(|bytes| bytes != file.content.as_bytes())
+                {
                     return Err("immutable_package_version_conflict".into());
                 }
                 updates.push((target, file.content.as_bytes().to_vec()));
@@ -359,7 +439,9 @@ pub fn execute(
                     "language_id": competition.language_id
                 }))?;
                 let configuration_path = version.join("contest.json");
-                if configuration_path.exists() && fs::read(&configuration_path)? != configuration {
+                if files::read_file(&configuration_path)?
+                    .is_some_and(|bytes| bytes != configuration)
+                {
                     return Err("immutable_competition_configuration_conflict".into());
                 }
                 active["configuration_sha256"] =
@@ -407,10 +489,11 @@ pub fn execute(
         _ => return Err("preparation_template_required".into()),
     };
     let journal = files::apply(
-        &journal_path(identity, &command.job_id),
+        &journal_path(identity, &command.job_id)?,
         &command.job_id,
         completion,
         updates,
+        bind,
         authorized,
         |updates| {
             if matches!(command.template, Template::DeployScripts { .. }) {
@@ -418,7 +501,7 @@ pub fn execute(
             }
             login_windows::as_user(account.0, || {
                 for update in updates {
-                    if fs::read(&update.path)? != update.content {
+                    if files::read_file(&update.path)?.as_ref() != Some(&update.content) {
                         return Err("ordinary_account_content_unreadable".into());
                     }
                 }

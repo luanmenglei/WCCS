@@ -1,3 +1,4 @@
+use crate::http_response::SuccessResponse;
 use crate::{AgentResult as Result, connection, identity::Identity, local_state::persist};
 use futures_util::StreamExt;
 use reqwest::blocking::Client;
@@ -453,7 +454,7 @@ fn network_checks(
         .get(format!("{server}/api/health"))
         .send()
         .ok()
-        .and_then(|r| r.error_for_status().ok())
+        .and_then(|r| r.require_success().ok())
         .and_then(|r| r.json::<Value>().ok());
     let connected = health
         .as_ref()
@@ -502,7 +503,7 @@ fn network_checks(
                     .send()
                     .ok()
             })
-            .and_then(|r| r.error_for_status().ok())
+            .and_then(|r| r.require_success().ok())
             .and_then(|r| r.json::<Value>().ok());
         if registered
             .as_ref()
@@ -515,7 +516,7 @@ fn network_checks(
     }
     let context = response
         .ok()
-        .and_then(|r| r.error_for_status().ok())
+        .and_then(|r| r.require_success().ok())
         .and_then(|r| r.json::<Value>().ok())
         .filter(|v| v["protocol_version"] == 1 && v["device_id"] == identity.device_id);
     let authenticated = context.is_some();
@@ -548,7 +549,7 @@ fn network_checks(
             .json(&heartbeat)
             .send()
             .ok()
-            .and_then(|r| r.error_for_status().ok())
+            .and_then(|r| r.require_success().ok())
             .and_then(|r| r.json::<HeartbeatReply>().ok())
             .is_some_and(|r| {
                 r.protocol_version == 1 && matches!(r.lifecycle.as_str(), "enabled" | "disabled")
@@ -682,7 +683,7 @@ pub fn flush(
             .header("X-WCCS-Device-ID", &identity.device_id)
             .json(&envelope.report)
             .send()?
-            .error_for_status()?
+            .require_success()?
             .json()?;
         if response["accepted"] != true
             || response["request_id"] != envelope.report.request_id

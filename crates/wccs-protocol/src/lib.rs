@@ -12,6 +12,7 @@ pub mod recovery;
 
 mod device;
 mod tool_checks;
+mod windows_paths;
 pub use device::{Heartbeat, HeartbeatReply, ImageRegistration, Registration, image_device_id};
 pub use tool_checks::{
     CheckResult, Job, PublishRequest, RecheckRequest, validate_result, validate_tools,

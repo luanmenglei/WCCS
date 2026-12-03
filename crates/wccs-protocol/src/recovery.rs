@@ -125,7 +125,7 @@ pub struct Manifest {
 pub fn relative(path: &str) -> bool {
     !path.is_empty()
         && path.encode_utf16().count() <= 32_767
-        && path.split('/').all(crate::distribution::windows_component)
+        && path.split('/').all(crate::windows_paths::component)
 }
 fn hash(value: &str) -> bool {
     value.len() == 64
@@ -160,12 +160,6 @@ impl Manifest {
             })
     }
     pub fn valid(&self) -> bool {
-        let paths: std::collections::HashSet<_> = self
-            .files
-            .iter()
-            .map(|f| f.path.to_lowercase())
-            .chain(self.directories.iter().map(|d| d.to_lowercase()))
-            .collect();
         (crate::preparation::directory(&self.target) || volume_root(&self.target))
             && self.volume.guid.len() <= 128
             && !self.volume.guid.is_empty()
@@ -173,7 +167,6 @@ impl Manifest {
             && !self.volume.serial.is_empty()
             && self.volume.label.len() <= 256
             && self.files.len() + self.directories.len() <= MAX_ENTRIES
-            && paths.len() == self.files.len() + self.directories.len()
             && self.files.iter().all(|f| {
                 relative(&f.path)
                     && hash(&f.sha256)
@@ -190,6 +183,10 @@ impl Manifest {
                 .try_fold(0u64, |sum, f| sum.checked_add(f.size))
                 .is_some()
             && self.directories.iter().all(|d| relative(d))
+            && crate::windows_paths::distinct_tree(
+                self.files.iter().map(|f| f.path.as_str()),
+                self.directories.iter().map(String::as_str),
+            )
     }
 }
 
@@ -251,6 +248,23 @@ mod compatibility_tests {
             directories: vec![],
         }
     }
+    #[test]
+    fn files_cannot_be_parents_of_files_or_directories() {
+        let mut tree = manifest();
+        tree.files[0].path = "Team/a".into();
+        let mut second = tree.files[0].clone();
+        second.path = "team/A-1".into();
+        tree.files.push(second.clone());
+        tree.directories = vec!["Team".into(), "team/b/nested".into()];
+        assert!(tree.valid());
+        second.path = "team/A/code.cpp".into();
+        tree.files.insert(0, second);
+        assert!(!tree.valid());
+        tree.files.remove(0);
+        tree.directories.push("TEAM/A/cache".into());
+        assert!(!tree.valid());
+    }
+
     #[test]
     fn legacy_contract_is_preserved_and_extended_cleanup_has_separate_budget() {
         let mut options = options();

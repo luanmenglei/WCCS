@@ -40,10 +40,29 @@ pub fn run(
     if simulate_login && !test_mode {
         return Err("simulation_requires_test_mode".into());
     }
-    if !test_mode && let Err(error) = crate::contest_desktop::recover_startup(&path) {
-        log_error(&path, "desktop_recovery_conflict", error.as_ref());
-    }
-    let accounts: Option<Box<dyn crate::login::Runtime>> = if simulate_login {
+    let instance = token();
+    let presentation: crate::presentation::Shared = Default::default();
+    let mut host = Controller {
+        desktop_work: None,
+        held_waiting: None,
+        presentation: presentation.clone(),
+        path: path.clone(),
+        executable: executable.clone(),
+        accounts: None,
+        test_mode,
+        instance: instance.clone(),
+        child: None,
+        command: None,
+        command_retired: false,
+        report: None,
+        actual: Actual::default(),
+        last_ui: Instant::now(),
+        stage_started: Instant::now(),
+        command_deadline: Instant::now(),
+    };
+    // Native account initialization can fail. Try restoring the independent waiting policy first.
+    let _ = host.recover_waiting_policy();
+    host.accounts = if simulate_login {
         let identity: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
         Some(Box::new(crate::login::Simulator::open(
             path.with_extension("login-simulation"),
@@ -59,29 +78,23 @@ pub fn run(
     } else {
         None
     };
+    let mut startup_desktop = (!test_mode).then_some(|| {
+        crate::contest_desktop::recover_startup(&path, &|| {
+            if stop.load(Ordering::Acquire) {
+                Err("service_stopping".into())
+            } else {
+                Ok(())
+            }
+        })
+    });
+    if let Err(error) = host.recover_standby(&mut startup_desktop) {
+        log_error(&path, "startup_policy_recovery_pending", error.as_ref());
+    }
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
     log(&path, "host_started")?;
     let runtime = tokio::runtime::Runtime::new()?;
-    let instance = token();
-    let presentation: crate::presentation::Shared = Default::default();
-    let mut host = Controller {
-        desktop_work: None,
-        held_waiting: None,
-        presentation: presentation.clone(),
-        path: path.clone(),
-        executable: executable.clone(),
-        accounts,
-        test_mode,
-        instance: instance.clone(),
-        child: None,
-        command: None,
-        report: None,
-        actual: Actual::default(),
-        last_ui: Instant::now(),
-        stage_started: Instant::now(),
-        command_deadline: Instant::now(),
-    };
-    // Startup never replays waiting authority. Recovery failures remain observable.
-    let _ = host.recover_accounts();
     let http = crate::windows_agent::initialize_worker(&path).map_err(|e| e.to_string())?;
     let discovery_worker = crate::discovery::enabled(&http.0).then(|| {
         let path = path.clone();
@@ -171,7 +184,7 @@ pub fn run(
             }
             let delay = backoff + rand::random::<u64>() % 3;
             for _ in 0..delay * 5 {
-                let _ = host.recover_accounts();
+                let _ = host.recover_standby(&mut startup_desktop);
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -235,6 +248,7 @@ struct Controller {
     instance: String,
     child: Option<Child>,
     command: Option<Command>,
+    command_retired: bool,
     report: Option<Report>,
     actual: Actual,
     last_ui: Instant,
@@ -242,6 +256,16 @@ struct Controller {
     command_deadline: Instant,
 }
 impl Controller {
+    fn poll_account_channels(&mut self) -> Result<()> {
+        if self
+            .accounts
+            .as_mut()
+            .is_some_and(|accounts| accounts.poll_channel_loss())
+        {
+            self.fail("ipc_or_session_failed")?;
+        }
+        Ok(())
+    }
     fn observe_accounts(&mut self) {
         self.actual.account = Some(
             self.accounts
@@ -257,6 +281,16 @@ impl Controller {
         self.observe_accounts();
         policy.and(result)
     }
+    fn recover_standby(&mut self, desktop: &mut Option<impl FnOnce() -> Result<()>>) -> Result<()> {
+        self.recover_accounts()?;
+        self.poll_account_channels()?;
+        if let Some(recover) = desktop.take()
+            && let Err(error) = recover()
+        {
+            log_error(&self.path, "desktop_recovery_pending", error.as_ref());
+        }
+        Ok(())
+    }
     fn recover_waiting_policy(&mut self) -> Result<()> {
         if self.test_mode {
             return Ok(());
@@ -271,8 +305,28 @@ impl Controller {
         }
         result
     }
+    fn revoke_desktop(&mut self) -> Option<crate::contest_desktop::Worker> {
+        let desktop = self.desktop_work.take();
+        if let Some(worker) = &desktop {
+            worker.revoke();
+        }
+        desktop
+    }
+    fn release_control(&mut self) -> (Result<()>, Result<()>) {
+        self.command_retired = true;
+        let desktop = self.revoke_desktop();
+        let stopped = self.stop_session();
+        let recovery = self.recover_accounts();
+        // The file worker has its own token for compensation. Release the session policies
+        // before waiting for an outstanding download or journal rollback to finish.
+        drop(desktop);
+        (stopped, recovery)
+    }
     fn stop_child(&mut self) -> Result<()> {
-        self.desktop_work = None;
+        let _desktop = self.revoke_desktop();
+        self.stop_session()
+    }
+    fn stop_session(&mut self) -> Result<()> {
         self.held_waiting = None;
         if let Some(child) = &mut self.child {
             child.stop()?;
@@ -356,6 +410,7 @@ impl Controller {
             if crate::service::monotonic_ms().saturating_sub(last_sync) > 5_000 {
                 return Err("control_heartbeat_expired".into());
             }
+            self.poll_account_channels()?;
             self.observe_accounts();
             if self.actual.detail == "waiting_policy_recovery_failed"
                 && self.recover_accounts().is_ok()
@@ -370,8 +425,7 @@ impl Controller {
                 .as_ref()
                 .is_some_and(|s| s.phase == "controlled" && !s.login_complete())
             {
-                self.stop_child()?;
-                let _ = self.recover_accounts();
+                self.fail("ipc_or_session_failed")?;
             }
             let session = ipc::discover(self.test_mode).ok();
             let session_key = session.as_ref().map(|s| s.key.clone());
@@ -420,6 +474,8 @@ impl Controller {
             {
                 return Err("control_protocol_mismatch".into());
             }
+            // A broker can exit while we are waiting for the controller's response.
+            self.poll_account_channels()?;
             if let Some(command) = grants.current(reply.command) {
                 if command.device_id != device
                     || command.generation != reply.generation
@@ -455,8 +511,9 @@ impl Controller {
                     return Err(error);
                 }
             } else {
-                self.stop_child()?;
-                if self.recover_accounts().is_ok() {
+                let (stopped, recovery) = self.release_control();
+                stopped?;
+                if recovery.is_ok() {
                     self.actual = if session.is_some() {
                         Actual::default()
                     } else {
@@ -508,8 +565,7 @@ impl Controller {
         Ok(())
     }
     fn fail(&mut self, detail: &str) -> Result<()> {
-        let stopped = self.stop_child();
-        let recovery = self.recover_accounts();
+        let (stopped, recovery) = self.release_control();
         self.observe_accounts();
         self.actual = Actual {
             state: "failed".into(),
@@ -579,6 +635,7 @@ impl Controller {
                 })
                 .cloned();
             self.command = Some(command);
+            self.command_retired = false;
             self.stage_started = Instant::now();
             self.command_deadline = Instant::now()
                 + Duration::from_secs(if renewable {
@@ -589,10 +646,16 @@ impl Controller {
             self.stage("accepted")?;
             return Ok(());
         }
+        if self.command.as_ref() != Some(&command) {
+            return Err("control_command_conflict".into());
+        }
+        if self.command_retired {
+            return Ok(());
+        }
         if Instant::now() >= self.command_deadline {
             return self.fail("command_expired");
         }
-        if renewable && self.command.as_ref() == Some(&command) {
+        if renewable {
             self.command_deadline = Instant::now() + Duration::from_secs(lease);
         }
         let lease = lease.min(
@@ -601,9 +664,6 @@ impl Controller {
                 .as_secs()
                 .max(1),
         );
-        if self.command.as_ref() != Some(&command) {
-            return Err("control_command_conflict".into());
-        }
         if self.report.as_ref().is_some_and(|r| r.stage == "failed") {
             return Ok(());
         }
@@ -690,15 +750,22 @@ impl Controller {
             {
                 return self.fail("contest_desktop_failed");
             }
+            // File operations use the exact remaining command lifetime. The session IPC uses whole seconds.
+            let deadline_ms = crate::service::monotonic_ms()
+                + self
+                    .command_deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(lease))
+                    .as_millis() as u64;
             let work = self.desktop_work.get_or_insert_with(|| {
                 crate::contest_desktop::Worker::start(
                     self.path.clone(),
                     command.clone(),
                     session.sid().to_owned(),
-                    lease,
+                    deadline_ms,
                 )
             });
-            match work.progress(lease) {
+            match work.progress(deadline_ms) {
                 Ok(true) => (),
                 Ok(false) => {
                     if let (Some(child), Some(held)) = (&mut self.child, &self.held_waiting)
@@ -891,6 +958,7 @@ mod tests {
                 instance: "instance".into(),
                 child: None,
                 command: None,
+                command_retired: false,
                 report: None,
                 actual: Actual::default(),
                 last_ui: Instant::now(),
@@ -929,6 +997,147 @@ mod tests {
         fs::remove_dir(host.path.parent().unwrap()).unwrap();
     }
     #[test]
+    fn standby_restores_both_policies_before_attempting_desktop_recovery() -> Result<()> {
+        use std::cell::Cell;
+        struct Accounts {
+            attempts: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl crate::login::Runtime for Accounts {
+            fn state(&self) -> wccs_protocol::login::AccountState {
+                wccs_protocol::login::AccountState::unavailable()
+            }
+            fn recover(&mut self) -> Result<()> {
+                if self.attempts.fetch_add(1, Ordering::Relaxed) == 1 {
+                    return Err("synthetic_account_recovery_pending".into());
+                }
+                Ok(())
+            }
+            fn accept(&mut self, _: &Command) -> Result<()> {
+                unreachable!()
+            }
+            fn advance(&mut self, _: &Command, _: u64) -> Result<bool> {
+                unreachable!()
+            }
+        }
+        let (mut host, _) = fixture();
+        host.test_mode = false;
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        host.accounts = Some(Box::new(Accounts {
+            attempts: attempts.clone(),
+        }));
+        let waiting = host.path.with_extension("waiting-policy.json");
+        fs::write(&waiting, b"interrupted synthetic journal")?;
+        let desktop_calls = Cell::new(0);
+        let mut desktop = Some(|| -> Result<()> {
+            assert!(!waiting.exists());
+            assert_eq!(attempts.load(Ordering::Relaxed), 3);
+            desktop_calls.set(desktop_calls.get() + 1);
+            Err("synthetic_file_in_use".into())
+        });
+        assert!(host.recover_standby(&mut desktop).is_err());
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert!(desktop.is_some());
+        fs::remove_file(&waiting)?;
+        assert!(host.recover_standby(&mut desktop).is_err());
+        assert!(desktop.is_some());
+        host.recover_standby(&mut desktop)?;
+        assert!(desktop.is_none());
+        host.recover_standby(&mut desktop)?;
+        assert_eq!(desktop_calls.get(), 1);
+        assert!(host.command.is_none());
+        let log = host.path.with_extension("host.log");
+        assert!(
+            fs::read_to_string(&log)?.contains("desktop_recovery_pending synthetic_file_in_use")
+        );
+        fs::remove_file(log)?;
+        cleanup(host);
+        Ok(())
+    }
+    #[test]
+    fn disconnect_releases_account_before_waiting_for_desktop_rollback() {
+        use std::sync::{atomic::AtomicU64, mpsc};
+        struct Accounts {
+            deadline: Arc<AtomicU64>,
+            recovered: mpsc::Sender<()>,
+        }
+        impl crate::login::Runtime for Accounts {
+            fn state(&self) -> wccs_protocol::login::AccountState {
+                wccs_protocol::login::AccountState::unavailable()
+            }
+            fn recover(&mut self) -> Result<()> {
+                assert_eq!(self.deadline.load(Ordering::Acquire), 0);
+                self.recovered.send(())?;
+                Ok(())
+            }
+            fn accept(&mut self, _: &Command) -> Result<()> {
+                unreachable!()
+            }
+            fn advance(&mut self, _: &Command, _: u64) -> Result<bool> {
+                unreachable!()
+            }
+        }
+        let (mut host, command) = fixture();
+        host.apply(command, None, 15, 900).unwrap();
+        let deadline = Arc::new(AtomicU64::new(u64::MAX));
+        let (sent, received) = mpsc::channel();
+        host.accounts = Some(Box::new(Accounts {
+            deadline: deadline.clone(),
+            recovered: sent,
+        }));
+        let thread = std::thread::spawn(move || {
+            received.recv_timeout(Duration::from_secs(5))?;
+            Ok(())
+        });
+        host.desktop_work = Some(crate::contest_desktop::Worker::from_test_thread(
+            deadline, thread,
+        ));
+        host.disconnect().unwrap();
+        assert!(host.desktop_work.is_none());
+        assert_eq!(host.report.as_ref().unwrap().stage, "failed");
+        cleanup(host);
+    }
+    #[test]
+    fn channel_loss_retires_a_completed_pause_without_renewing_its_lease() -> Result<()> {
+        struct LostChannels;
+        impl crate::login::Runtime for LostChannels {
+            fn poll_channel_loss(&mut self) -> bool {
+                true
+            }
+            fn state(&self) -> wccs_protocol::login::AccountState {
+                wccs_protocol::login::AccountState::unavailable()
+            }
+            fn recover(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn accept(&mut self, _: &Command) -> Result<()> {
+                unreachable!()
+            }
+            fn advance(&mut self, _: &Command, _: u64) -> Result<bool> {
+                unreachable!()
+            }
+        }
+        let (mut host, mut command) = fixture();
+        command.expires_at = wccs_protocol::control::UNTIL_RESUMED;
+        host.apply(command.clone(), None, 5, 900)?;
+        host.held_waiting = Some(command.clone());
+        host.stage("succeeded")?;
+        let deadline = host.command_deadline;
+        host.accounts = Some(Box::new(LostChannels));
+        host.poll_account_channels()?;
+        assert!(host.held_waiting.is_none());
+        host.apply(command.clone(), None, 15, 900)?;
+        assert_eq!(host.command_deadline, deadline);
+        assert_eq!(host.actual.detail, "ipc_or_session_failed");
+        assert_eq!(host.report.as_ref().unwrap().stage, "succeeded");
+        command.command_id = "fresh".into();
+        command.sequence += 1;
+        host.apply(command, None, 15, 900)?;
+        assert_eq!(host.report.as_ref().unwrap().stage, "accepted");
+        cleanup(host);
+        Ok(())
+    }
+
+    #[test]
     fn accepted_is_durable_and_no_session_cannot_complete() {
         let (mut host, command) = fixture();
         host.apply(command.clone(), None, 15, 900).unwrap();
@@ -952,6 +1161,12 @@ mod tests {
         host.command_deadline = soon;
         host.apply(command.clone(), None, 15, 900).unwrap();
         assert!(host.command_deadline > soon);
+        assert_eq!(host.actual.detail, "no_session");
+
+        // The missing session retired the first grant. Exercise expiry on a fresh grant.
+        command.sequence += 1;
+        command.command_id = "second-pause".into();
+        host.apply(command.clone(), None, 15, 900).unwrap();
         host.command_deadline = Instant::now() - Duration::from_secs(1);
         host.apply(command, None, 15, 900).unwrap();
         assert_eq!(host.actual.detail, "command_expired");

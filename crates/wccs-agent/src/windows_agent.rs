@@ -1,6 +1,7 @@
 //! 负责设备注册、凭据轮换、HTTP 心跳和工具检查任务。
+use crate::http_response::SuccessResponse;
 use crate::{AgentResult as Result, identity::Identity, local_state::persist};
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, Response};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path, time::Duration};
 use wccs_inventory::{
@@ -64,6 +65,24 @@ fn run_locked(path: &Path, once: bool) -> Result<()> {
     }
 }
 
+fn heartbeat_reply(response: Response) -> Result<HeartbeatReply> {
+    let reply: HeartbeatReply = response.require_success()?.json()?;
+    if reply.protocol_version != PROTOCOL_VERSION
+        || !matches!(reply.lifecycle.as_str(), "enabled" | "disabled")
+    {
+        return Err("服务协议版本或设备状态不兼容".into());
+    }
+    Ok(reply)
+}
+
+fn result_receipt(response: Response) -> Result<()> {
+    let receipt: serde_json::Value = response.require_success()?.json()?;
+    if receipt["accepted"] != true {
+        return Err("tool_result_ack_mismatch".into());
+    }
+    Ok(())
+}
+
 fn cycle(client: &Client, identity: &mut Identity, boot_id: &str, path: &Path) -> Result<u64> {
     let server = crate::connection::server(path, identity)?;
     let credential = identity.device_token.as_ref().unwrap().clone();
@@ -91,11 +110,9 @@ fn cycle(client: &Client, identity: &mut Identity, boot_id: &str, path: &Path) -
             .header("X-WCCS-Device-ID", &identity.device_id)
             .json(&heartbeat)
             .send()?;
-        if probe.status().is_success() {
-            promote(identity, path, &candidate)?;
-            return Ok(5);
-        }
-        return Err("凭据切换未恢复，请管理员核对撤销或重新授权状态".into());
+        heartbeat_reply(probe).map_err(|_| "凭据切换未恢复，请管理员核对撤销或重新授权状态")?;
+        promote(identity, path, &candidate)?;
+        return Ok(5);
     }
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
         let registration = Registration {
@@ -111,7 +128,7 @@ fn cycle(client: &Client, identity: &mut Identity, boot_id: &str, path: &Path) -
             ))
             .json(&identity.registration_body(registration, path)?)
             .send()?
-            .error_for_status()?
+            .require_success()?
             .json()?;
         if registered["status"] == "pending" {
             println!(
@@ -127,12 +144,7 @@ fn cycle(client: &Client, identity: &mut Identity, boot_id: &str, path: &Path) -
             .json(&heartbeat)
             .send()?;
     }
-    let reply: HeartbeatReply = response.error_for_status()?.json()?;
-    if reply.protocol_version != PROTOCOL_VERSION
-        || !matches!(reply.lifecycle.as_str(), "enabled" | "disabled")
-    {
-        return Err("服务协议版本或设备状态不兼容".into());
-    }
+    let reply = heartbeat_reply(response)?;
     if let Some(rotation_id) = &reply.rotation_id {
         rotate(client, identity, path, &server, rotation_id)?;
         return Ok(5);
@@ -149,10 +161,10 @@ fn cycle(client: &Client, identity: &mut Identity, boot_id: &str, path: &Path) -
             .header("X-WCCS-Device-ID", &identity.device_id)
             .json(&result)
             .send()?;
-        if !matches!(response.status().as_u16(), 200 | 410) {
-            response.error_for_status()?;
+        if response.status() != reqwest::StatusCode::GONE {
+            result_receipt(response)?;
         }
-        fs::write(path.with_extension("completed"), &result.job_id)?;
+        persist(&path.with_extension("completed"), result.job_id.as_bytes())?;
         fs::remove_file(&pending)?;
     }
     if reply.lifecycle == "disabled" {
@@ -191,20 +203,15 @@ fn cycle(client: &Client, identity: &mut Identity, boot_id: &str, path: &Path) -
         boot_id: boot_id.into(),
         tools,
     };
-    let temporary = path.with_extension("pending.tmp");
-    let mut file = fs::File::create(&temporary)?;
-    serde_json::to_writer(&mut file, &result)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temporary, &pending)?;
-    client
+    persist(&pending, &serde_json::to_vec(&result)?)?;
+    let response = client
         .post(format!("{server}/api/device/result"))
         .bearer_auth(&credential)
         .header("X-WCCS-Device-ID", &identity.device_id)
         .json(&result)
-        .send()?
-        .error_for_status()?;
-    fs::write(&completed, &job.job_id)?;
+        .send()?;
+    result_receipt(response)?;
+    persist(&completed, job.job_id.as_bytes())?;
     fs::remove_file(&pending)?;
     println!(
         "device={} config={} job={} result_accepted",
@@ -259,10 +266,13 @@ fn rotate(
             candidate
         }
     };
-    client.post(format!("{server}/api/device/rotate"))
+    let receipt: serde_json::Value = client.post(format!("{server}/api/device/rotate"))
         .bearer_auth(identity.device_token.as_ref().unwrap())
         .json(&serde_json::json!({"device_id":identity.device_id,"request_id":candidate.request_id,"new_token":candidate.new_token}))
-        .send()?.error_for_status()?;
+        .send()?.require_success()?.json()?;
+    if receipt["ok"] != true {
+        return Err("credential_rotation_ack_mismatch".into());
+    }
     promote(identity, path, &candidate)
 }
 
@@ -328,5 +338,37 @@ pub fn run_worker(
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::http;
+
+    fn response(status: u16, body: &'static str) -> Response {
+        http::Response::builder()
+            .status(status)
+            .body(body)
+            .unwrap()
+            .into()
+    }
+
+    #[test]
+    fn result_needs_direct_acceptance_before_removing_pending_file() {
+        for status in [301, 302, 303, 304, 307, 308, 401, 429, 503] {
+            assert!(result_receipt(response(status, r#"{"accepted":true}"#)).is_err());
+        }
+        assert!(result_receipt(response(200, r#"{"accepted":false}"#)).is_err());
+        assert!(result_receipt(response(204, "")).is_err());
+        assert!(result_receipt(response(200, r#"{"accepted":true,"stale":true}"#)).is_ok());
+    }
+
+    #[test]
+    fn candidate_credential_requires_a_direct_protocol_heartbeat() {
+        const REPLY: &str = r#"{"protocol_version":1,"server_time":1,"lifecycle":"disabled"}"#;
+        assert!(heartbeat_reply(response(307, REPLY)).is_err());
+        assert!(heartbeat_reply(response(200, r#"{"ok":true}"#)).is_err());
+        assert!(heartbeat_reply(response(200, REPLY)).is_ok());
     }
 }

@@ -1,5 +1,6 @@
 //! 一轮维护轮询使用同一份设备身份与凭据。续权还要检查当前配置是否仍指向该服务器。
 use super::journal::Record;
+use crate::http_response::SuccessResponse;
 use crate::{AgentResult as Result, connection, identity::Identity};
 use reqwest::blocking::Client;
 use std::{fs, path::Path};
@@ -9,7 +10,7 @@ use wccs_session::ipc;
 pub(super) struct Channel<'a> {
     pub(super) client: &'a Client,
     pub(super) path: &'a Path,
-    instance: &'a str,
+    pub(super) instance: &'a str,
     pub(super) test_mode: bool,
     pub(super) simulation: bool,
     pub(super) identity: Identity,
@@ -39,15 +40,21 @@ impl<'a> Channel<'a> {
         })
     }
     pub(super) fn post_result(&self, record: &Record) -> Result<()> {
-        let receipt: serde_json::Value = self
+        let request = self
             .client
-            .post(format!("{}/api/device/maintenance/result", record.server))
+            .post(format!("{}/api/device/maintenance/result", self.server))
             .bearer_auth(&self.credential)
             .header("X-WCCS-Device-ID", &self.identity.device_id)
-            .json(&record.result)
-            .send()?
-            .error_for_status()?
-            .json()?;
+            .json(&record.result);
+        // The server allows 15 seconds for the entire request. Keep short receipts on
+        // the normal polling budget, but allow a recovery manifest and its ACK to finish.
+        let request = if record.result.recovery.is_some() {
+            request.timeout(std::time::Duration::from_secs(18))
+        } else {
+            request
+        };
+        let receipt: serde_json::Value = crate::http_response::read_ack(request.send()?)
+            .map_err(|e| e as Box<dyn std::error::Error>)?;
         if receipt["accepted"] != true
             || receipt["job_id"] != record.command.job_id
             || receipt["stage"] != record.result.stage
@@ -94,6 +101,7 @@ impl<'a> Channel<'a> {
             self.client
                 .post(format!("{}/api/device/maintenance/poll", self.server))
                 .header("x-wccs-volume-policy", "1")
+                .header("x-wccs-recovery-root", "1")
                 .header(
                     "x-wccs-shutdown",
                     if !self.test_mode || self.simulation {
@@ -119,7 +127,7 @@ impl<'a> Channel<'a> {
                 .retain(|capability| capability != "recovery-v2");
             response = send(&input)?;
         }
-        let reply: Reply = response.error_for_status()?.json()?;
+        let reply: Reply = response.require_success()?.json()?;
         if reply.schema_version != 1 {
             return Err("maintenance_protocol_mismatch".into());
         }
@@ -151,12 +159,13 @@ impl<'a> Channel<'a> {
         self.client
             .post(format!("{}/api/device/maintenance/authorize", self.server))
             .header("x-wccs-volume-policy", "1")
+            .header("x-wccs-recovery-root", "1")
             .bearer_auth(&self.credential)
             .header("X-WCCS-Device-ID", &self.identity.device_id)
             .json(&input)
             .send()
             .ok()
-            .and_then(|response| response.error_for_status().ok())
+            .and_then(|response| response.require_success().ok())
             .and_then(|response| response.json::<serde_json::Value>().ok())
             .is_some_and(|reply| {
                 reply["schema_version"] == 1 && reply["command_digest"] == command_digest
@@ -168,35 +177,101 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::time::Duration;
+    fn request_body(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        use std::io::Read;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            header.push(byte[0]);
+            assert!(header.len() < 8192);
+        }
+        let header = String::from_utf8(header).unwrap();
+        let length: usize = header
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().unwrap())
+            })
+            .unwrap();
+        let mut bytes = vec![0; length];
+        stream.read_exact(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn recovery_manifest_can_receive_ack_after_poll_timeout() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body: wccs_protocol::maintenance::Result =
+                serde_json::from_slice(&request_body(&mut stream)).unwrap();
+            assert!(body.recovery.is_some());
+            std::thread::sleep(Duration::from_secs(4));
+            let ack = r#"{"accepted":true,"job_id":"job","stage":"succeeded"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ack}",
+                ack.len()
+            )
+            .unwrap();
+        });
+        let command = super::super::sample_command();
+        let mut result = super::super::result(&command, "succeeded", "recovery_inspected");
+        result.recovery = Some(
+            serde_json::from_value(json!({
+                "target":"synthetic","volume":{"guid":"id","serial":"1","label":"","system":false},
+                "files":[],"directories":[]
+            }))
+            .unwrap(),
+        );
+        let record = Record {
+            server: server.clone(),
+            device_binding: "binding".into(),
+            command,
+            result,
+            acknowledged: false,
+            preparation_digest: None,
+            inspection_root: None,
+        };
+        let identity = serde_json::from_value(json!({
+            "server":server,"device_id":"device","enrollment_token":"synthetic"
+        }))
+        .unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        Channel {
+            client: &client,
+            server,
+            identity,
+            credential: "synthetic".into(),
+            instance: "instance",
+            path: Path::new("unused"),
+            test_mode: true,
+            simulation: true,
+        }
+        .post_result(&record)
+        .unwrap();
+        worker.join().unwrap();
+    }
     #[test]
     fn old_server_capability_rejection_falls_back_to_legacy_poll() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let server = format!("http://{}", listener.local_addr().unwrap());
         let worker = std::thread::spawn(move || {
             for attempt in 0..2 {
                 let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut header = Vec::new();
-                while !header.ends_with(b"\r\n\r\n") {
-                    let mut byte = [0];
-                    stream.read_exact(&mut byte).unwrap();
-                    header.push(byte[0]);
-                    assert!(header.len() < 8192);
-                }
-                let header = String::from_utf8(header).unwrap();
-                let length: usize = header
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse().unwrap())
-                    })
-                    .unwrap();
-                let mut bytes = vec![0; length];
-                stream.read_exact(&mut bytes).unwrap();
+                let bytes = request_body(&mut stream);
                 let input: Poll = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(input.session_key.as_deref(), Some("recovery-simulation"));
                 assert_eq!(

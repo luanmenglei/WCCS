@@ -1,3 +1,4 @@
+use crate::http_response::SuccessResponse;
 use crate::{AgentResult as Result, connection, identity::Identity, local_state::persist};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -113,7 +114,7 @@ fn update(
         .header("X-WCCS-Device-ID", &identity.device_id)
         .json(&json!({"instance_id":instance,"session_key":session}))
         .send()?
-        .error_for_status()?
+        .require_success()?
         .json()?;
     let received_tick = tick();
     let round_trip = started.elapsed().as_millis() as u64;
@@ -153,7 +154,7 @@ fn update(
         .header("X-WCCS-Device-ID", &identity.device_id)
         .json(&display)
         .send()?
-        .error_for_status()?
+        .require_success()?
         .json()?;
     if receipt["accepted"] != true || receipt["command_id"] != display.data.command_id {
         return Err("presentation_ack_mismatch".into());

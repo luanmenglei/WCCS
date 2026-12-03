@@ -26,45 +26,27 @@ pub fn relative_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 200
         && path.split('/').all(|part| {
-            !part.is_empty()
-                && part != "."
-                && part != ".."
-                && !part.ends_with(['.', ' '])
+            crate::windows_paths::component(part)
                 && part
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-                && ![
-                    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
-                    "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7",
-                    "LPT8", "LPT9",
-                ]
-                .contains(
-                    &part
-                        .split('.')
-                        .next()
-                        .unwrap()
-                        .to_ascii_uppercase()
-                        .as_str(),
-                )
         })
 }
 pub fn directory(path: &str) -> bool {
     windows_absolute_file(path)
         && path.as_bytes().get(1) == Some(&b':')
-        && path[3..].split(['\\', '/']).all(|p| {
-            !p.is_empty()
-                && p != "."
-                && p != ".."
-                && !p.ends_with(['.', ' '])
-                && !p.contains([':', '"', '*', '?', '<', '>', '|'])
-        })
+        && path[3..]
+            .split(['\\', '/'])
+            .all(crate::windows_paths::component)
 }
 impl Package {
     pub fn valid(&self) -> bool {
         let total: usize = self.files.iter().map(|f| f.content.len()).sum();
         self.schema_version == 1
             && valid_id(&self.id)
+            && crate::windows_paths::component(&self.id)
             && valid_id(&self.version)
+            && crate::windows_paths::component(&self.version)
             && valid_id(&self.configuration_version)
             && valid_id(&self.runtime_tool_id)
             && !self.runtime_file_version.is_empty()
@@ -76,18 +58,17 @@ impl Package {
             && !self.files.is_empty()
             && self.files.len() <= 64
             && total <= 128 * 1024
-            && self.files.iter().all(|f| {
-                relative_path(&f.path)
-                    && !f.path.eq_ignore_ascii_case("manifest.json")
-                    && digest(&f.content) == f.sha256
-            })
             && self
                 .files
                 .iter()
-                .map(|f| f.path.to_ascii_lowercase())
-                .collect::<std::collections::HashSet<_>>()
-                .len()
-                == self.files.len()
+                .all(|f| relative_path(&f.path) && digest(&f.content) == f.sha256)
+            && crate::windows_paths::distinct_tree(
+                self.files
+                    .iter()
+                    .map(|f| f.path.as_str())
+                    .chain(std::iter::once("manifest.json")),
+                std::iter::empty(),
+            )
     }
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -169,13 +150,11 @@ impl Profile {
             .all(|p| directory(p))
             && self.links.len() <= 32
             && self.links.iter().all(|l| {
-                !l.name().is_empty()
-                    && l.name().len() <= 80
-                    && !l
-                        .name()
-                        .chars()
-                        .any(|c| c.is_control() || "\\/:*?\"<>|".contains(c))
-                    && !l.name().ends_with(['.', ' '])
+                l.name().len() <= 80
+                    && crate::windows_paths::component(l.name())
+                    && (matches!(l, Link::Website { .. })
+                        || !["恢复后关机", "恢复后重启"].contains(&l.name())
+                            && (self.competition.is_none() || l.name() != "比赛终端"))
             })
             && self
                 .links
@@ -191,10 +170,12 @@ impl Profile {
                         ["compilecpp.ps1", "submit.ps1", "contest-common.ps1"]
                             .iter()
                             .all(|name| package.files.iter().any(|file| file.path == *name))
-                            && !package
-                                .files
-                                .iter()
-                                .any(|file| file.path.eq_ignore_ascii_case("contest.json"))
+                            && !package.files.iter().any(|file| {
+                                file.path
+                                    .split('/')
+                                    .next()
+                                    .is_some_and(|root| root.eq_ignore_ascii_case("contest.json"))
+                            })
                     })
             })
     }
@@ -243,5 +224,13 @@ mod tests {
         assert!(super::relative_path("bin/compilecpp.ps1"));
         assert!(!super::directory("D:\\Contest\\..\\Windows"));
         assert!(!super::directory("D:\\"));
+        for path in [
+            r"D:\Contest\NUL\Work",
+            r"D:\COM².log",
+            r"D:\Contest\CONOUT$",
+        ] {
+            assert!(!super::directory(path));
+        }
+        assert!(super::directory(r"D:\竞赛\ConsoleTools"));
     }
 }

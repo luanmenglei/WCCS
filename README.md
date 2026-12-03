@@ -17,7 +17,7 @@ Linux 上的 Rust 服务端与 PostgreSQL 保存比赛、设备及操作回执�
 | 要做的事 | 从这里开始 |
 | --- | --- |
 | 服务器 IP 未定，生成赛场信任材料、打包客户端和通知机房 | [免固定 IP 部署手册](docs/tasks/site-discovery.md) |
-| 首次部署 Linux 服务、配置 HTTPS、备份数据库 | [Linux 部署说明](docs/tasks/linux-deployment.md) |
+| 首次部署 Linux 服务、配置 HTTPS、备份数据库 | [Linux 部署说明](docs/tasks/linux-deployment.md)；[升级备份工具](scripts/backup-server.py)使用 Python 3.11+ 标准库与 PostgreSQL 的 psql、pg_dump、pg_restore，调用示例见[备份和恢复步骤](docs/tasks/linux-deployment.md#备份发布切换与恢复) |
 | 准备候选服务器、切换、回退或处理入口不可用 | [服务器切换手册](docs/tasks/server-cutover.md) |
 | 制作统一镜像、处理克隆后注册和复原 | [母机与镜像部署手册](docs/tasks/image-deployment-field-guide.md) |
 | 安装、诊断或恢复一台 Windows 客户端 | [单机现场操作手册](docs/tasks/offline-client-field-guide.md) |

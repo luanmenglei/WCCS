@@ -90,6 +90,8 @@ InitializeLogin 停止匹配服务、先恢复教学，再通过受保护的一�
 
 Rollback 恢复最近一次更新前的 bin、包清单及部署版本，身份、账户日志、DPAPI 与现场文件持续保留，服务保持停止。重复 Rollback 核对旧摘要后返回。当前回退支持 state_schema=1 的成套版本，状态版本不兼容时拒绝升级。SCM 启动成功后仍需联网/会话诊断，失败时从同一完整包运行 Rollback。
 
+新版在移动第一个目录前把回退记为 `rolling_back`。断电后，镜像启动会继续回退；手工运维可从原包再次运行 Rollback。事务未完成时 Start 和 Upgrade 会提示先回退。同一版本的支持包在暂存和使用时都须与所选包的完整清单一致，清单冲突时保留材料供核对。
+
 首次安装需要撤回时，运行 `client.cmd -Action RollbackInstall -Target TARGET`。该入口先恢复账户和策略、撤销本安装拥有的 provider，再移除匹配服务，保留受保护数据与证据。如已确认机器 CA 也应撤回，增加 `-RemoveCa`，仅删除本次安装记录为新增的 CA。安装前已有的信任证书保持原有归属。撤回后可用相同材料再次 Install，注册身份继续沿用，登录组件需再次 InitializeLogin。
 
 安装中断后重复同包、同目标和同身份路径的 Install，完成剩余阶段。安装成功后的重复 Install 核对二进制和服务。若目录仅创建到一半且尚无 `field-installation.json`，先采集目录所有者和内容，确认是本次空目录后由工作人员重命名隔离，再用原安装路径重新安装。已有历史测试安装缺少逐机记录时先使用原恢复入口恢复教学，再进行新目录安装和重新注册。
@@ -105,6 +107,7 @@ Rollback 恢复最近一次更新前的 bin、包清单及部署版本，身份�
 | 服务器离线或断网 | 等待单调超时撤回，再 Diagnose；等待窗口退出、教学账户启用、策略恢复、原程序和文件保留 | 执行 Recover，导出证据；联网恢复后在页面重新明确启用 |
 | 服务崩溃或 SCM 重试耗尽 | `client.cmd -Action Recover -Target TARGET`；返回 teaching_recovered_service_stopped | 核对 data 中账户/策略日志和恢复管理员登录，修复具体冲突后重复 |
 | 服务挂死 | 先 Recover，超时后显式 `client.cmd -Action Recover -Target TARGET -ForceStop` | 工具只结束已核对 SCM 路径、PID 和 Own Process 的 agent，随后恢复；进程身份不符时带回证据 |
+| 本机登录或电源管道启动失败，或运行中退出 | 在比赛账户页核对逐机状态。运行中退出会触发本轮控制撤销和教学恢复。客户端会继续上报并重试。若报告恢复冲突，执行恢复教学或本包的 Recover | 通信恢复后重新预览并确认登录。如持续未就绪，用 Diagnose 核对服务与账户状态，保留原恢复日志 |
 | 登录组件异常 | `client.cmd -Action RemoveProvider -Target TARGET`，核对本包 CLSID 注册项消失、Windows 原生密码入口可用 | 即使账户恢复失败，也尝试撤销本安装拥有的 provider；原账户/策略失败仍需 Recover |
 | 策略原值冲突或损坏 | Recover 后 Diagnose；policy_recovery_pending=false、教学账户启用、实际 Task Manager 策略与安装前记录一致 | 本机查看受保护 waiting-policy 日志，核对当前注册表类型、值、SID 与原值；仅修复已确认冲突后重试，保留无法确认的原始证据 |
 | 服务程序损坏 | 从原完整包 Verify 后 Recover，使用包内受核对的独立 agent 恢复 | 有升级备份时执行 Rollback；首次安装可执行 RollbackInstall，再用原材料 Install、InitializeLogin 和 Diagnose，身份与文件保留 |

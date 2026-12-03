@@ -122,41 +122,83 @@ sudo systemctl status wccs --no-pager
 curl --cacert /path/to/ca.crt "https://$SERVER_IP/"
 ```
 
+2026-12-03 开发分支的 `--init` 在 Unix 上以 0600 创建新配置和含明文初始口令的 `admin-access.json`，新建父目录的权限上限为 0700。上面的部署步骤预建 root:wccs 的 0750 目录，并在配置完成后单独授予服务组读取 `server.json` 的权限。旧安装可用 `sudo stat -c '%U:%G %a %n' /etc/wccs /etc/wccs/{server,admin-access}.json` 核对，登录材料应由 root 持有且仅 root 可读写。若旧登录材料曾对其他账户开放，收紧文件权限后还需更换已暴露的管理员口令。
+
 本轮首次安装受进程 umask 影响，发布目录及配置目录误设为 0700，服务日志分别报告 CHDIR 和 PermissionDenied。已改为发布目录 0755、配置目录 root:wccs 0750，并在触发启动频率限制后执行 `systemctl reset-failed wccs`。上述安装命令使用显式 `install -m` 固定权限。HTTP 就绪和真实登录均已复核。
 
 ## 备份、发布切换与恢复
 
-每次升级前记录当前 release、二进制 SHA-256 与 schema_version，并创建 PostgreSQL 自包含备份及配置备份。配置备份包含管理材料和 TLS 私钥，使用 root 专用目录。
+在已核对来源、由运维控制的源码目录执行下列命令。需要 Python 3.11+、PostgreSQL 客户端工具，以及能读取数据库和配置的运维账户。备份期间保持发布链接、配置和数据库结构稳定。数据库导出包含 `pg_dump` 快照可见的业务数据。赛中继续写入时，另行记录最终停写和同步点。
 
 ```bash
-sudo install -d -m 0700 /var/backups/wccs
-sudo sh -c 'umask 077; runuser -u postgres -- pg_dump -Fc wccs > /var/backups/wccs/before-upgrade.dump'
-sudo sh -c 'umask 077; tar -czf /var/backups/wccs/before-upgrade-config.tar.gz -C /etc wccs'
-readlink /opt/wccs/current
-sha256sum /opt/wccs/current/wccs-server
-sudo -u postgres psql -d wccs -c 'SELECT version FROM schema_version'
+set -euo pipefail
+sudo install -d -o root -g root -m 0700 /var/backups/wccs
+BACKUP=$(sudo python3 -I scripts/backup-server.py create \
+  --backup-root /var/backups/wccs --config-dir /etc/wccs \
+  --release-dir /opt/wccs/current --database wccs --postgres-os-user postgres)
+sudo python3 -I scripts/backup-server.py verify "$BACKUP"
+BACKUP_SHA256=$(sudo sha256sum "$BACKUP/SHA256SUMS" | cut -d ' ' -f 1)
+printf '本次完整备份 %s，清单 SHA-256 %s\n' "$BACKUP" "$BACKUP_SHA256"
 ```
 
-安装新版本到独立 release 目录，核对构建结果、依赖、配置兼容性和目录权限，随后停服务并切换链接。发布和回退由单个运维操作串行执行。
+每次调用独占创建一份目录，包含数据库导出、配置归档和记录旧 release 路径、服务程序 SHA-256、数据库版本的 `release.json`。最后发布的 `SHA256SUMS` 覆盖这三个文件。导出中断后，保留本次目录供核对，下一次调用另建目录。将目录名和清单摘要保存在独立的运维记录中。恢复时用该摘要核对所选备份。配置归档含初始登录材料和 TLS 私钥，转移时仍须使用受保护的位置。工具遇到配置树中的链接或特殊文件会停止。采用链接布局时，先在受保护的独立目录整理实际生效的普通文件副本，记录链接关系，用该副本作为配置源并演练恢复。另行备份配置引用的树外文件、DOMjudge 的数据库与配置、PostgreSQL 集群角色，以及回退所需的原程序和 Web 发布目录。
+
+### 在独立库验证恢复
+
+在隔离的恢复环境准备源库涉及的角色，并使 `BACKUP` 指向转入的完整备份目录。以下命令使用该环境的本地 PostgreSQL；在运行任何业务服务前先通过数据库与配置检查。
 
 ```bash
-NEXT_RELEASE=/opt/wccs/releases/next-release
+set -euo pipefail
+: "${BACKUP:?填写本次完整备份的绝对路径}" "${BACKUP_SHA256:?填写备份时独立记录的清单摘要}"
+sudo python3 -I scripts/backup-server.py verify "$BACKUP" --manifest-sha256 "$BACKUP_SHA256"
+sudo tar -tzf "$BACKUP/config.tar.gz" >/dev/null
+RESTORE_DB="wccs_restore_$(date -u +%Y%m%d%H%M%S)_$$"
+sudo -u postgres createdb --template=template0 -O wccs "$RESTORE_DB"
+sudo sh -ec 'runuser -u postgres -- pg_restore --single-transaction --exit-on-error -d "$2" < "$1/database.dump"' sh "$BACKUP" "$RESTORE_DB"
+EXPECTED=$(sudo python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["schema_version"])' "$BACKUP/release.json")
+ACTUAL=$(sudo -u postgres psql -XAt -v ON_ERROR_STOP=1 -d "$RESTORE_DB" -c 'SELECT version FROM schema_version')
+test "$ACTUAL" = "$EXPECTED"
+printf '恢复库 %s，schema %s\n' "$RESTORE_DB" "$ACTUAL"
+```
+
+核对最近比赛、待恢复座位、请求回执和归档。需登录验证时，另建临时配置，指定恢复库、回环监听地址和测试 origin，清除生产 `domjudge_config`，在与现场设备及评测端隔离的网络中进行。将恢复后的配置内容和发布记录一起核对，记录可用恢复点后再切换。历史演练曾在独立恢复库中验证登录、1 台合成设备、1 间机房与 1 场比赛。
+
+### 切换已核对的发布
+
+安装新版本到独立 release 目录，核对构建结果、依赖、配置兼容性与目录权限。以下命令适用于同一主机上正在服务的实例。由一名运维人员串行执行切换，用本次专属临时目录准备新链接，避免使用上次中断遗留的链接。
+
+```bash
+set -euo pipefail
+: "${BACKUP:?填写本次已完成恢复演练的备份目录}" "${BACKUP_SHA256:?填写备份时独立记录的清单摘要}"
+sudo python3 -I scripts/backup-server.py verify "$BACKUP" --manifest-sha256 "$BACKUP_SHA256"
+: "${NEXT_RELEASE:?填写已核对的 release 目录}"
+TARGET=$(realpath -e -- "$NEXT_RELEASE")
+case "$TARGET" in /opt/wccs/releases/*) ;; *) echo '目标不在发布目录内' >&2; exit 1;; esac
+test -x "$TARGET/wccs-server"
+test -L /opt/wccs/current
+sudo systemctl is-active --quiet wccs
+: "${WEB_MANIFEST_SHA256:?填写本次目标版本的构建端摘要}"
+PREVIOUS=$(realpath -e -- /opt/wccs/current)
+LINK_DIR=$(sudo mktemp -d /opt/wccs/.switch-XXXXXXXX)
+sudo ln -s -- "$TARGET" "$LINK_DIR/current"
+sudo ln -s -- "$PREVIOUS" "$LINK_DIR/previous"
 sudo systemctl stop wccs
-sudo ln -s "$NEXT_RELEASE" /opt/wccs/current.next
-sudo mv -Tf /opt/wccs/current.next /opt/wccs/current
+if ! sudo mv -Tf -- "$LINK_DIR/current" /opt/wccs/current; then
+  sudo systemctl start wccs
+  exit 1
+fi
+if ! (cd /opt/wccs/current && sudo -u wccs ./wccs-server --check-standby /etc/wccs/server.json "$WEB_MANIFEST_SHA256") |
+    python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["database_read_only"] is not False)'; then
+  sudo mv -Tf -- "$LINK_DIR/previous" /opt/wccs/current
+  sudo systemctl start wccs
+  exit 1
+fi
 sudo systemctl start wccs
+sudo unlink "$LINK_DIR/previous"
+sudo rmdir "$LINK_DIR"
 ```
 
-服务启动后核对 HTTPS、管理登录、数据和客户端重连。回退时将 `NEXT_RELEASE` 设为记录的旧目录。本轮验证同一二进制的二次发布目录与回切，数据库版本保持 12，设备、机房、比赛及管理登录保留。涉及 schema 升级的历史二进制回退须核对其支持版本，必要时使用配套数据库与配置备份恢复。
-
-备份实测恢复到独立 `wccs_restore_check` 数据库，使用临时回环 8788 服务验证管理登录、1 台合成设备、1 间机房和 1 场比赛。探针已停止，数据库保留供复核。
-
-```bash
-sudo -u postgres createdb -O wccs wccs_restore_check
-sudo sh -c 'runuser -u postgres -- pg_restore --exit-on-error -d wccs_restore_check < /var/backups/wccs/before-upgrade.dump'
-```
-
-临时验证配置复制现有配置，明确修改数据库名、回环监听地址和 HTTP origin，随后通过原管理登录/API 验证恢复的数据。测试完成停止临时实例，保留主服务。
+入口链接切到目标后，使用服务实际工作目录和配置再做一次只读预检。此时新进程尚未启动，预检失败可恢复刚记录的旧链接并重新启动旧版。新服务开始迁移或业务写入后需按最新数据库状态判断回退。服务启动后核对 HTTPS、管理登录、数据和客户端重连。回退时先检查旧程序对当前 schema 的兼容性及备份后的新写入。确认回退点后使用发布记录中的旧目录；恢复备份需依照已演练的程序、Web、配置和数据库组合。[接管与回退步骤](server-cutover.md)
 
 ## 本轮证据
 

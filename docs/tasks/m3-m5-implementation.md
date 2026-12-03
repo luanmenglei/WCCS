@@ -65,8 +65,10 @@ DOMjudge 配置检查中的数据库连接数、日志文件大小、图片上�
 
 先从现有工具配置核对 PowerShell 文件版本，再生成一个新版本清单。
 
+包 ID 和版本会成为 Windows 目录名。根目录的 `manifest.json` 由客户端生成，启用竞赛命令时还会生成 `contest.json`。脚本可放在子目录中，但文件和父目录不能同名，大小写变体也会参与冲突检查。[维护配置回归](security-review-2026-12-03.md#清单中的-windows-文件与目录)
+
 ```powershell
-python scripts/package-contest-scripts.py --source-directory scripts/contest --id wccs-contest --version v1 --configuration-version v1 --runtime-tool-id powershell --runtime-file-version 7.6.9.500 --source WCCS --license Project-internal --output artifacts/contest-scripts-v1.json
+python scripts/package-contest-scripts.py --source-directory scripts/contest --id wccs-contest --version v2 --configuration-version v1 --runtime-tool-id powershell --runtime-file-version 7.6.9.500 --source WCCS --license Project-internal --output artifacts/contest-scripts-v2.json
 ```
 
 在“桌面与脚本维护配置”导入清单，启用 compilecpp 和 submit，填写本场编译器工具 ID、DOMjudge 地址、比赛 ID 和语言 ID，发布并对已登录普通比赛账户的目标执行脚本部署。选手打开桌面 WCCS 文件夹里的比赛终端。
